@@ -101,7 +101,7 @@ example/
 
 ```bash
 python3 pypy_build.py <папка_или_.py> [-o OUT.pypy] [--format native|wrapper] [--entry main.py] [--class-name ИмяКласса]
-python3 pypy_build.py init <Name> [-d DIR] [--developer @nick]
+python3 pypy_build.py init <Name> [-d DIR] [--developer @JavaScript_XD]
 python3 pypy_build.py inspect <file.pypy>
 python3 pypy_build.py unpack <file.pypy> [-o DIR] [--force]
 ```

@@ -1062,7 +1062,7 @@ def init_project(
     name: str,
     *,
     directory: str | None = None,
-    developer: str = "@your_nick",
+    developer: str = "@JavaScript_XD",
 ) -> Path:
     """Создаёт готовый скелет многофайлового модуля Heroku для сборки в .pypy."""
     class_name = name.strip()
@@ -1175,7 +1175,7 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
         ),
         epilog=(
             "Другие подкоманды:\n"
-            "  pypy_build.py init <Name> [-d DIR] [--developer @nick]\n"
+            "  pypy_build.py init <Name> [-d DIR] [--developer @JavaScript_XD]\n"
             "  pypy_build.py inspect <file.pypy>\n"
             "  pypy_build.py unpack <file.pypy> [-o DIR] [--force]"
         ),
@@ -1259,8 +1259,8 @@ def _run_init(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--developer",
-        default="@your_nick",
-        help="Значение для '# meta developer:' (по умолчанию @your_nick)",
+        default="@JavaScript_XD",
+        help="Значение для '# meta developer:' (по умолчанию @JavaScript_XD)",
     )
     args = parser.parse_args(argv)
     created = init_project(

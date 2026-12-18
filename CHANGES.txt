@@ -30,7 +30,7 @@ PypyBuilder 0.3.0 -> 0.4.0 | PypyLoader 1.1.0 -> 1.2.0
 - Поддержка .pypyignore (glob-шаблоны файлов и папок, которые исключаются
   из сборки).
 - Новые подкоманды CLI (старый синтаксис pypy_build.py <source> сохранён):
-    pypy_build.py init <Name> [-d DIR] [--developer @nick]
+    pypy_build.py init <Name> [-d DIR] [--developer @JavaScript_XD]
     pypy_build.py inspect <file.pypy>
     pypy_build.py unpack <file.pypy> [-o DIR] [--force]
     pypy_build.py build <source> ...
@@ -126,7 +126,7 @@ PypyBuilder 0.2.0 -> 0.3.0 | PypyLoader 1.0.0 -> 1.1.0
 ---------------------------------------------------------------------
 - Трюк с heroku.__path__ в shim и wrapper оставил как есть: проверить
   его можно только на настоящем Heroku 2.2.0, а менять вслепую рискованно.
-- "# meta developer: @your_nick" не трогал: я не знаю твой ник. Впиши свой
+- В примерах и шаблоне init для meta developer используется @JavaScript_XD.
   в PypyLoader.py (первая строка) и пересобери PypyLoader.wrapper.pypy:
     python3 pypy_build.py PypyLoader.py --format wrapper -o PypyLoader.wrapper.pypy
 - tests/test_pypy_loader.py и tests/test_load.py (интеграционные, нужен

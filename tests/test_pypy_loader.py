@@ -194,7 +194,7 @@ class FakeCore(loader.Module):
         assert msg_arg is message
         assert save_fs is True
         print("generated shim head:\n", "\n".join(shim.splitlines()[:12]))
-        assert "# meta developer: @your_nick" in shim
+        assert "# meta developer: @JavaScript_XD" in shim
         assert "PypyDemo = getattr(_pypy_module, _PYPY_CLASS)" in shim
         compile(shim, "<generated shim>", "exec")
 

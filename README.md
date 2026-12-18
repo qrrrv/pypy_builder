@@ -1,4 +1,16 @@
-# pypy_builder — многофайловые модули Heroku Userbot (нативные .pypy + PypyLoader)
+# pypy_builder — многофайловые модули Heroku Userbot
+
+[![Tests](https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml) [![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/qrrrv/pypy_builder/releases/tag/v0.4.0) [![Heroku](https://img.shields.io/badge/Heroku-2.2.0%2B-orange)](https://github.com/qrrrv/pypy_builder) [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+**Установка прямо из GitHub — без ручного скачивания файлов:**
+
+```text
+.dlm https://raw.githubusercontent.com/qrrrv/pypy_builder/main/PypyLoader.py
+.pypydlm https://raw.githubusercontent.com/qrrrv/pypy_builder/main/dist/PypyDemo.pypy
+```
+
+Сначала выполните `.dlm` для установки PypyLoader; после его активации установите демо командой `.pypydlm`.
+
 
 Собирает папку модуля (**main.py + helper-файлы + assets/фото**) в один **нативный `.pypy`** — настоящий zip-архив, внутри которого файлы и фото лежат как обычные файлы. Ставится он через штатный `.lm`, но для этого на Heroku должен быть установлен модуль **PypyLoader** — это модуль-установщик, который учит `.lm` понимать нативные `.pypy`.
 
@@ -25,7 +37,8 @@
 
 Другому Heroku-пользователю достаточно один раз установить себе `PypyLoader.py` через `.lm` (или `.dlm`). После этого его `.lm` тоже понимает нативные `.pypy`. Никаких правок файлов Heroku и перезапусков не требуется.
 
-> ⚠️ **Безопасность.** PypyLoader перехватывает `.lm`, то есть видит каждый модуль, который ты ставишь. Тому, кому его отдаёшь, скажи прочитать `PypyLoader.py` перед установкой (он короткий).
+> [!WARNING]
+> **Безопасность.** PypyLoader перехватывает `.lm`, то есть видит каждый модуль, который ты ставишь. Перед установкой прочитай `PypyLoader.py` и устанавливай только доверенный код.
 
 `PypyLoader` не меняет ядро Heroku: он регистрирует команду `.lm`, которая перехватывает установку раньше штатного алиаса загрузчика, и сам распаковывает архив. При обновлении Heroku модуль остаётся в `loaded_modules` и продолжает работать.
 
@@ -33,9 +46,8 @@
 
 Сначала (один раз) поставь `PypyLoader.py` на свой Heroku:
 
-1. Отправь боту файл `PypyLoader.py` (он лежит рядом с этим README, копия — в Download).
-2. Ответь на файл: `.lm`.
-3. Проверь: `.pypystatus` — должно ответить, что PypyLoader активен.
+1. Установи загрузчик командой `.dlm https://raw.githubusercontent.com/qrrrv/pypy_builder/main/PypyLoader.py`.
+2. Проверь: `.pypystatus` — должно ответить, что PypyLoader активен.
 
 Потом собирай и ставь нативный пример:
 
@@ -44,7 +56,7 @@ cd ~/pypy_builder
 python3 pypy_build.py example -o dist/PypyDemo.pypy
 ```
 
-Отправь боту `dist/PypyDemo.pypy` (или копию из `/sdcard/Download/PypyDemo.pypy`) и ответь `.lm`.
+Установи пример командой `.pypydlm https://raw.githubusercontent.com/qrrrv/pypy_builder/main/dist/PypyDemo.pypy`.
 
 Проверка команд:
 
@@ -172,10 +184,8 @@ PypyLoader отклоняет архив **до распаковки**, если
 
 ```bash
 cd ~/pypy_builder
-PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 \
-  /data/data/com.termux/files/usr/bin/python3 tests/test_pypy_loader.py
-PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 \
-  /data/data/com.termux/files/usr/bin/python3 tests/test_load.py dist/PypyDemo.wrapper.pypy
+PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 python3 tests/test_pypy_loader.py
+PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 python3 tests/test_load.py dist/PypyDemo.wrapper.pypy
 ```
 
 Тест ничего не подключает к аккаунту и не меняет `~/Heroku/loaded_modules` (работает во временной папке).

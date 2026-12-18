@@ -1,4 +1,4 @@
-# meta developer: @your_nick
+# meta developer: @JavaScript_XD
 # meta version: 1.0.0
 
 __version__ = (1, 0, 0)

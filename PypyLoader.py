@@ -1,4 +1,4 @@
-# meta developer: @your_nick
+# meta developer: @JavaScript_XD
 # scope: heroku_min 2.2.0
 
 """PypyLoader — нативные .pypy-архивы для Heroku Userbot.

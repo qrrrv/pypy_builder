@@ -1,48 +1,69 @@
-PypyBuilder 0.3.0 -> 0.4.0 | PypyLoader 1.1.0 -> 1.2.0
+PypyBuilder 0.4.0 -> 0.5.0 | PypyLoader 1.2.0 -> 1.3.0
 Дата: 2026-12-18
 =====================================================================
 
-1. PypyLoader.py (1.1.0 -> 1.2.0)
+1. Фундамент рантайма и безопасность (Ed25519 + срок жизни + отзыв)
 ---------------------------------------------------------------------
-ИСПРАВЛЕНО
-- .pypystatus теперь сверяет папки с _referenced_packages(): осиротевшие
-  пакеты (после .ulm или обновления) больше не попадают в список активных,
-  а считаются только в строке "Осиротевших папок".
+- Постоянная папка данных `loaded_modules/_pypy_data/<ClassName>/`
+  (`from . import DATA_DIR, ASSETS_DIR` и `self.pypy_data_dir`), переживает
+  обновления и откаты `.pypy`.
+- Вендоринг библиотек (`libs/`): автоматически подключается в `sys.path`.
+- Криптографическая подпись разработчика Ed25519 (RFC 8032, чистый Python,
+  без pip-зависимостей), схема `heroku-pypy-sig-v2` (совместима с `sig-v1`).
+- Срок жизни подписи (`signed_at`, `expires_at`, флаги `--expires-in` и
+  `--expires-at`): привязывается к Ed25519-подписи, истёкшие архивы
+  отклоняются всегда; за 14 дней до истечения выводится предупреждение.
+- Отзыв ключей (локально и через подписанный JSON `revocations.json` /
+  `--revoke-url` / `# meta revoke_url:`): самоотзыв или отзыв доверенным
+  издателем, анти-откат по `updated_at` (исправлен перехват `ArchiveRejected`
+  внутри `except ValueError`), авто-синхронизация (раз в час), блокировка
+  `.pypytrust add` и `.pypyrollback` для отозванных ключей.
+- Защита от утечки `.pypykey` при сборке.
 
-ДОБАВЛЕНО
-- Предварительная проверка размера файла в Telegram (target.file.size) ДО
-  вызова download_media(bytes) в .lm и .pypyinfo — защита от OOM в Termux.
-- Команда .pypydlm <url>: потоковая установка нативных .pypy и обычных .py
-  по http/https ссылке с лимитом MAX_ARCHIVE_BYTES, запретом редиректов на
-  file:// и сохранением fail-closed проверки _check_pass.
-- Команда .pypyinfo [файл или url]: инспекция нативного .pypy в памяти до
-  установки (метаданные, версия, билдер, размер, SHA-256, список файлов,
-  найденные через AST команды и базовый AST-аудит чувствительных вызовов).
-- Понятная подсказка "обнови PypyLoader", если у архива format_version выше
-  поддерживаемой.
-- Версия 1.1.0 -> 1.2.0 (выводится в .pypystatus).
-
-2. pypy_build.py (0.3.0 -> 0.4.0)
+2. Удобство в Telegram (PypyLoader 1.3.0)
 ---------------------------------------------------------------------
-ДОБАВЛЕНО
-- Автоподхват requirements.txt из корня папки модуля в '# requires:' с
-  дедупликацией (работает и для native, и для wrapper).
-- Поддержка .pypyignore (glob-шаблоны файлов и папок, которые исключаются
-  из сборки).
-- Новые подкоманды CLI (старый синтаксис pypy_build.py <source> сохранён):
-    pypy_build.py init <Name> [-d DIR] [--developer @JavaScript_XD]
-    pypy_build.py inspect <file.pypy>
-    pypy_build.py unpack <file.pypy> [-o DIR] [--force]
-    pypy_build.py build <source> ...
-- Версия 0.3.0 -> 0.4.0.
+- Умный разбор GitHub-ссылок в `.pypydlm` и `.pypyinfo` (`blob/` -> `raw`,
+  `releases/latest` и `releases/tag/...` -> автоподбор `.pypy`-ассета).
+- Пакетная установка списком URL в `.pypydlm` (несколько ссылок или `.txt`).
+- Короткие алиасы: `.pydl` (`.pypydlm`), `.pyi` (`.pypyinfo`),
+  `.pyu` (`.pypyupdate`), `.pyrb` (`.pypyrollback`) и подсказки при
+  опечатках в именах модулей (`difflib`).
+- `.pypyinfo` автоматически прикрепляет локальный `assets/banner.*` или
+  `assets/icon.*` перед карточкой инспекции.
+- `.pypycat <цель> <файл>` и `.pypygrep <цель> <текст>` — просмотр и поиск
+  по коду без распаковки (по имени модуля, URL или реплаю).
+- `.pypyupdate [имя] [--force]` с показом `CHANGELOG.md` / `CHANGES.txt` и
+  защитой от downgrade доверенной подписи.
+- `.pypypin <имя>` / `.pypyunpin <имя>` — заморозка версии при массовых обнов.
+- `.pypyrollback <имя>` — откат на предыдущую версию (1 бэкап защищён от
+  обычного `.pypyclean`; `all` чистит и бэкапы).
+- `.pypyrm <имя> [--purge]` — полное удаление модуля (с `--purge` — и данных).
+- `.pypylog [N]` — история последних 20 событий.
+- `.pypynotify [on|off|check|<часы>]` — тихие уведомления об обновах в
+  Избранное (выключены по умолчанию, без автоустановки).
+- `.pypybuild <путь> [--install] [--optimize]` — сборка прямо из Telegram.
+- `.pypytrust` расширен подкомандами `revoke`, `unrevoke`, `revoke-url`, `sync`.
 
-3. Пересобрано и проверено
+3. Удобство сборки (pypy_build.py 0.5.0)
 ---------------------------------------------------------------------
-- dist/PypyDemo.pypy, dist/PypyDemo.wrapper.pypy, PypyLoader.wrapper.pypy.
-- tests/test_limits.py расширен до 22 проверок (включая локальный HTTP
-  для .pypydlm, anti-OOM, .pypyinfo, .pypystatus, requirements.txt,
-  .pypyignore, init/inspect/unpack round-trip). Все 22 проверки: OK.
-- tests/test_pypy_loader.py дополнен проверкой .pypydlm/.pypyinfo.
+- Глобальный конфиг `~/.config/pypy_builder/config.json` (или `PYPY_CONFIG`)
+  и env-переменные (`PYPY_SIGN_KEY`, `PYPY_OWNER`, `PYPY_REVOKE_URL`,
+  `PYPY_OUT_DIR`, `PYPY_EXPIRES_IN`, `PYPY_OPTIMIZE_ASSETS`); новая
+  подкоманда `pypy_build.py config [show|set|unset|path]`.
+- Интерактивный `pypy_build.py init` (без аргумента имени или с `-i`) и
+  флаг `--libs`.
+- `--version-from-git` (версия из последнего git-тега) и `--optimize-assets`
+  (сжатие PNG/JPEG/WEBP в `assets/` через Pillow без изменения исходников).
+- Новые команды: `revoke`, `verify-revocations`, `verify --revocations`.
+
+4. Визуалы и тесты
+---------------------------------------------------------------------
+- Добавлены графические ассеты: `assets/banner.png`, `assets/logo.png`,
+  `assets/architecture.png`, `assets/security.png`, а также
+  `example/assets/banner.png` и `example/assets/icon.png` (+ `CHANGELOG.md`).
+- Пересобраны `dist/PypyDemo.pypy`, `dist/PypyDemo.wrapper.pypy` и
+  `PypyLoader.wrapper.pypy`.
+- Обновлены `tests/test_limits.py` и `tests/test_pypy_loader.py`.
 
 =====================================================================
 

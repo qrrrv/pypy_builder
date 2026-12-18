@@ -1,205 +1,145 @@
-# pypy_builder — многофайловые модули Heroku Userbot
+<p align="center">
+  <img src="assets/banner.png" alt="pypy_builder v0.5.0" width="100%">
+</p>
 
-[![Tests](https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml) [![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/qrrrv/pypy_builder/releases/tag/v0.4.0) [![Heroku](https://img.shields.io/badge/Heroku-2.2.0%2B-orange)](https://github.com/qrrrv/pypy_builder) [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+<p align="center">
+  <a href="https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml"><img src="https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
+  <img src="https://img.shields.io/badge/version-0.5.0-blue" alt="version 0.5.0">
+  <img src="https://img.shields.io/badge/PypyLoader-1.3.0-purple" alt="PypyLoader 1.3.0">
+  <img src="https://img.shields.io/badge/Heroku-2.2.0%2B-orange" alt="Heroku 2.2.0+">
+  <img src="https://img.shields.io/badge/Ed25519-RFC%208032-emerald" alt="Ed25519">
+  <img src="https://img.shields.io/badge/License-MIT-green" alt="License MIT">
+</p>
 
-**Установка прямо из GitHub — без ручного скачивания файлов:**
+Установка прямо из GitHub — без ручного скачивания файлов:
 
 ```text
 .dlm https://raw.githubusercontent.com/qrrrv/pypy_builder/main/PypyLoader.py
-.pypydlm https://raw.githubusercontent.com/qrrrv/pypy_builder/main/dist/PypyDemo.pypy
+.pypydlm https://github.com/qrrrv/pypy_builder/blob/main/dist/PypyDemo.pypy
 ```
 
-Сначала выполните `.dlm` для установки PypyLoader; после его активации установите демо командой `.pypydlm`.
+Сначала выполните `.dlm` для установки **PypyLoader**; после его активации `.pypydlm` (алиас `.pydl`) сам поймёт даже обычную ссылку `github.com/.../blob/...` или страницу релиза `.../releases/latest`.
 
+`pypy_builder` собирает папку модуля (**main.py + helpers + assets/ + libs/ + CHANGELOG.md**) в один **нативный `.pypy`** (zip-архив) с постоянной папкой данных, вендорингом библиотек, обновлениями/откатом, криптографической подписью **Ed25519** (срок жизни + списки отзыва) и набором QoL-команд для работы с телефона и Termux. Старый self-extracting формат `--format wrapper` для стокового `.lm` также сохранён.
 
-Собирает папку модуля (**main.py + helper-файлы + assets/фото**) в один **нативный `.pypy`** — настоящий zip-архив, внутри которого файлы и фото лежат как обычные файлы. Ставится он через штатный `.lm`, но для этого на Heroku должен быть установлен модуль **PypyLoader** — это модуль-установщик, который учит `.lm` понимать нативные `.pypy`.
-
-Старый формат `wrapper` (self-extracting Python-файл, работает на стоковом `.lm` без PypyLoader) тоже остался: собирается флагом `--format wrapper`.
-
-## Как это выглядит для пользователя
-
-1. Один раз поставить **PypyLoader.py** обычным `.lm`. Он добавляет поддержку нативных `.pypy` без правки ядра Heroku.
-2. Дальше любой нативный `.pypy` ставится так же просто:
-
-```text
-отправил PypyDemo.pypy боту → ответил .lm
-```
-
-Внутри `.lm` теперь:
-
-| Файл | Что делает |
-|---|---|
-| `.py` | как раньше — ставится обычный модуль |
-| старый `.pypy` (self-extracting Python) | как раньше — ставится обёртка |
-| новый нативный `.pypy` (zip) | распаковывается многофайловый пакет с фото, ставится модуль |
-
-### Как поделиться с другим пользователем
-
-Другому Heroku-пользователю достаточно один раз установить себе `PypyLoader.py` через `.lm` (или `.dlm`). После этого его `.lm` тоже понимает нативные `.pypy`. Никаких правок файлов Heroku и перезапусков не требуется.
+<p align="center">
+  <img src="assets/architecture.png" alt="Архитектура .pypy" width="100%">
+</p>
 
 > [!WARNING]
-> **Безопасность.** PypyLoader перехватывает `.lm`, то есть видит каждый модуль, который ты ставишь. Перед установкой прочитай `PypyLoader.py` и устанавливай только доверенный код.
+> **Безопасность.** PypyLoader перехватывает `.lm`, то есть видит каждый модуль, который вы ставите. Перед установкой прочитайте `PypyLoader.py` и устанавливайте только доверенный код.
 
-`PypyLoader` не меняет ядро Heroku: он регистрирует команду `.lm`, которая перехватывает установку раньше штатного алиаса загрузчика, и сам распаковывает архив. При обновлении Heroku модуль остаётся в `loaded_modules` и продолжает работать.
+## Команды в Telegram (PypyLoader v1.3.0)
 
-## Быстрый старт
+| Команда | Алиас | Что делает |
+|---|---|---|
+| `.lm` | — | Установить `.py`, `wrapper` или нативный `.pypy` из файла/реплая (с anti-OOM до скачивания) |
+| `.pypydlm <url...>` | `.pydl` | Установить `.pypy`/`.py` по ссылке (`github.com/blob`, `releases/latest` или списком из `.txt`) |
+| `.pypyinfo [файл\|url]` | `.pyi` | Инспекция `.pypy` в памяти до установки (подпись, срок, отзыв, файлы, AST-чек + локальный баннер) |
+| `.pypycat <цель> <файл>` | — | Открыть текстовый файл внутри `.pypy` (по имени модуля, URL или реплаю) |
+| `.pypygrep <цель> <текст>` | — | Поиск строки по всем текстовым файлам внутри `.pypy` |
+| `.pypyupdate [имя] [--force]` | `.pyu` | Обновить модуль или все незамороженные `.pypy` (показывает `CHANGELOG.md` и защищает подпись от downgrade) |
+| `.pypyrollback <имя>` | `.pyrb` | Откатить модуль на предыдущую версию (заблокирован для отозванных ключей) |
+| `.pypypin` / `.pypyunpin <имя>` | — | Заморозить / разморозить версию для массового `.pypyupdate` |
+| `.pypyrm <имя> [--purge]` | — | Полностью выгрузить и удалить модуль (с `--purge` — и его `_pypy_data/`) |
+| `.pypytrust [...]` | — | Доверенные и отозванные ключи Ed25519, `revoke-url`, `sync`, `strict on/off` |
+| `.pypynotify [on\|off\|check\|часы]` | — | Тихие уведомления об обновах в Избранное (без автоустановки, выключены по умолчанию) |
+| `.pypybuild <путь> [--install] [--optimize]` | — | Собрать `.pypy` прямо из Telegram через `pypy_build.py` |
+| `.pypylog [N]` | — | Журнал последних 20 событий |
+| `.pypystatus` / `.pypyclean [all]` | — | Активные пакеты (с метками `✅`, `⛔revoked`, `⌛expired`, `pin`, `update`, `rollback`) и очистка |
 
-Сначала (один раз) поставь `PypyLoader.py` на свой Heroku:
+При опечатках в имени модуля команды подсказывают ближайшие совпадения.
 
-1. Установи загрузчик командой `.dlm https://raw.githubusercontent.com/qrrrv/pypy_builder/main/PypyLoader.py`.
-2. Проверь: `.pypystatus` — должно ответить, что PypyLoader активен.
+## Подпись Ed25519, срок жизни и отзыв ключей
 
-Потом собирай и ставь нативный пример:
+<p align="center">
+  <img src="assets/security.png" alt="Конвейер проверки подписи Ed25519" width="100%">
+</p>
 
-```bash
-cd ~/pypy_builder
-python3 pypy_build.py example -o dist/PypyDemo.pypy
-```
-
-Установи пример командой `.pypydlm https://raw.githubusercontent.com/qrrrv/pypy_builder/main/dist/PypyDemo.pypy`.
-
-Проверка команд:
-
-- `.pypydemo Тест` — текст + картинка из `assets/demo.png`;
-- `.pypyextra` — команда из отдельного файла `extra.py`;
-- `.pypyinfo` — инспекция `.pypy`-архива в памяти до установки (файлы, команды, базовый AST-чек);
-- `.pypydlm <url>` — установка `.pypy` или `.py` по прямой http/https ссылке;
-- `.pypystatus` — список активных установленных нативных пакетов и счётчик осиротевших папок.
-
-## Структура исходников
-
-```
-example/
-├── main.py         # входной файл: класс-наследник loader.Module, @loader.tds, команды
-├── extra.py        # отдельный файл: миксин с ещё одной командой
-├── greetings.py    # helper с функцией
-├── assets/
-│   └── demo.png    # картинка для модуля
-└── __init__.py     # необязателен; если нет — билдер добавит пустой
-```
-
-- Входной файл: `main.py` → `module.py` → единственный `.py` в корне с классом-наследником Module. Можно указать явно: `--entry module.py`.
-- Входной файл должен лежать **в корне** папки модуля и содержать класс с базой `loader.Module` (или `Module`).
-- В главном файле и файлах в корне пакета работает обычный импорт Heroku: `from .. import loader, utils`.
-- Если helper лежит во вложенной папке, `..` там указывает на корень пакета — для loader/utils используй абсолютный импорт `from heroku import loader, utils`.
-- Команды можно объявлять в helper-файлах через миксин: главный класс наследует миксин, загрузчик видит команды (в демо это `extra.py` → `.pypyextra`).
-- `__file__` у `main.py` — реальный путь к распакованному файлу; ассеты открываются как обычно: `Path(__file__).parent / "assets"`.
-- Один архив = один модуль. Если в `main.py` несколько классов-наследников Module — укажи `--class-name`.
-
-## Что переносится в метаданные
-
-Из шапки `main.py` (комментарии до первого `class`/`def`) билдер берёт:
-
-- строки `# meta ...` (`developer`, `banner`, `pic` и т.п.);
-- `# scope: ...` (`heroku_min`, `inline`, `ffmpeg`, `hikka_only` и т.п.);
-- `# requires: ...`, `# packages: ...`, `# packurl: ...`;
-- `__version__ = ...` (литерал в верхнем уровне файла).
-
-Они кладутся в манифест `.pypy`, а установщик переносит их в генерируемую обёртку, которую читает Heroku. Поэтому `# requires:` продолжает работать: Heroku сам поставит зависимости.
-
-## Команды билдера
+Схема `heroku-pypy-sig-v2` (на чистом Python, RFC 8032, без внешних зависимостей) привязывает к Ed25519-подписи хэши всех файлов, метаданные манифеста, **`signed_at`**, **`expires_at`** и **`revoke_url`**. Старые архивы `sig-v1` остаются совместимыми.
 
 ```bash
-python3 pypy_build.py <папка_или_.py> [-o OUT.pypy] [--format native|wrapper] [--entry main.py] [--class-name ИмяКласса]
-python3 pypy_build.py init <Name> [-d DIR] [--developer @JavaScript_XD]
-python3 pypy_build.py inspect <file.pypy>
-python3 pypy_build.py unpack <file.pypy> [-o DIR] [--force]
+# 1. Один раз создать ключ разработчика (НЕ коммитьте .pypykey в Git!)
+python3 pypy_build.py keygen -o dev.pypykey --owner @author
+
+# 2. Собрать и подписать со сроком жизни 90 дней и URL списка отзыва
+python3 pypy_build.py example -o dist/PypyDemo.pypy   --sign-key dev.pypykey   --expires-in 90d   --revoke-url https://raw.githubusercontent.com/user/repo/main/revocations.json   --optimize-assets
+
+# 3. При компрометации или ротации ключа — выпустить подписанный revocations.json
+python3 pypy_build.py revoke -k dev.pypykey --reason "key rotated" -o revocations.json
+python3 pypy_build.py verify-revocations revocations.json --key dev.pypykey
+python3 pypy_build.py verify dist/PypyDemo.pypy --revocations revocations.json
 ```
 
-- `--format native` (по умолчанию) — настоящий zip-`.pypy`. Нужен установленный PypyLoader на том Heroku, куда ставишь.
-- `--format wrapper` — старый self-extracting Python-`.pypy`; работает на стоковом `.lm` без PypyLoader. По умолчанию без `-o` файл называется `<ClassName>.wrapper.pypy`.
-- Без `-o` нативный файл называется `<ClassName>.pypy` в текущей папке.
-- Одиночный `.py` тоже можно собрать: `python3 pypy_build.py путь/Модуль.py`.
-- Игнорируются: скрытые файлы/папки (начинающиеся с точки), `venv`, `env`, `node_modules`, `__pycache__`, `.pyc`, `.pyo`, `.pypy`, `.pyz`, симлинки. Скрытые файлы не пакуются специально, чтобы случайно не отправить токены.
-- Сборка детерминированная: одинаковое содержимое даёт одинаковый архив.
-- Нативный архив содержит `_pypy_manifest.json` (формат, entry, class, metadata, version) — не переименовывай этот файл в архиве и не используй такое имя в корне модуля.
+В Telegram:
+* `.pypytrust add <author> <pubkey_b64>` — добавить доверенный ключ.
+* `.pypytrust revoke <key_id|author> [причина]` / `unrevoke <key_id>` — локальный отзыв/снятие отзыва.
+* `.pypytrust revoke-url add <url> [issuer_pubkey_b64]` и `.pypytrust sync` — подключение и синхронизация подписанного списка отзыва (авто-синхронизация в `.pypydlm`/`.pypyupdate` раз в час).
+* `.pypytrust strict on|off` — разрешать только доверенные подписи.
 
-## Как работает нативный .pypy
+Приоритет проверок: `invalid` → `revoked` → `expired` → `trusted` / `valid_untrusted`. Повреждённые, отозванные и истёкшие подписи отклоняются **всегда**, даже при выключенном `strict`.
 
-1. `.lm` перехватывается PypyLoader: он скачивает файл и проверяет, zip ли это.
-2. Если zip — читает `_pypy_manifest.json`, проверяет формат и распаковывает содержимое (кроме манифеста) в:
+## Фундамент рантайма и разработка
 
+```text
+my_module/
+├── main.py          # класс-наследник loader.Module
+├── extra.py         # миксины и helper-файлы
+├── CHANGELOG.md     # опционально: показывается при .pypyupdate
+├── assets/          # demo.png, banner.png / icon.png (показывается в .pypyinfo)
+├── libs/            # опционально: pure-Python библиотеки (автоматически в sys.path)
+├── requirements.txt # опционально: автоперенос в # requires:
+├── .pypyignore      # опционально: glob-исключения при сборке
+└── __init__.py      # опционально
 ```
-~/Heroku/loaded_modules/_pypy/_pypy_<имя>_<хэш>/
-```
 
-3. Генерируется маленький `.py`-shim: он добавляет `loaded_modules/_pypy` в `heroku.__path__`, импортирует пакет `heroku._pypy_...` и отдаёт класс модуля. Этот shim регистрируется штатным `LoaderMod.load_module` и сохраняется в `loaded_modules/<Класс>_<tg_id>.py`.
-4. Настоящий код модуля, helper-файлы, картинки лежат в распакованном пакете. Класс регистрируется штатно: команды, config, DB, watcher'ы, inline — всё работает.
-5. При рестарте штатный загрузчик Heroku подхватывает shim из `loaded_modules`; PypyLoader для загрузки уже установленных нативных модулей не нужен.
-
-Если же файл — не zip (обычный `.py` или старая self-extracting `.pypy`-обёртка), PypyLoader просто декодирует его и передаёт штатному `LoaderMod.load_module`, как делал старый `.lm`.
+* **Постоянные данные (`DATA_DIR`):** папка `loaded_modules/_pypy_data/<ClassName>/` переживает обновления и `.pypyclean`; доступна как `from . import DATA_DIR, ASSETS_DIR` и `self.pypy_data_dir`.
+* **Глобальный конфиг билдера:** `~/.config/pypy_builder/config.json` (или `PYPY_CONFIG`) и env-переменные `PYPY_SIGN_KEY`, `PYPY_OWNER`, `PYPY_REVOKE_URL`, `PYPY_OUT_DIR`, `PYPY_EXPIRES_IN`, `PYPY_OPTIMIZE_ASSETS`:
+  ```bash
+  python3 pypy_build.py config set out_dir ~/storage/downloads
+  python3 pypy_build.py config set owner @author
+  python3 pypy_build.py config show
+  ```
+* **Команды `pypy_build.py` (v0.5.0):**
+  ```bash
+  python3 pypy_build.py <source> [-o OUT] [--format native|wrapper] [--sign-key KEY] [--expires-in 90d | --expires-at YYYY-MM-DD] [--revoke-url URL] [--update-url URL] [--optimize-assets] [--version-from-git]
+  python3 pypy_build.py init [Name] [-d DIR] [--developer @author] [--libs] [-i]
+  python3 pypy_build.py config [show|set <k> <v>|unset <k>|path]
+  python3 pypy_build.py keygen [-o pypy_dev.pypykey] [--owner @author]
+  python3 pypy_build.py sign <file.pypy> --key <key.pypykey> [--expires-in 90d] [--revoke-url URL]
+  python3 pypy_build.py verify <file.pypy> [--pubkey B64 | --key FILE] [--revocations FILE]
+  python3 pypy_build.py revoke -k <key.pypykey> [--revoke-key FILE | --revoke-id ID] [-o revocations.json] [--append]
+  python3 pypy_build.py verify-revocations <revocations.json> [--pubkey B64 | --key FILE]
+  python3 pypy_build.py inspect <file.pypy>
+  python3 pypy_build.py unpack <file.pypy> [-o DIR] [--force]
+  ```
 
 ## Лимиты безопасности
 
-PypyLoader отклоняет архив **до распаковки**, если он превышает лимиты (защита от zip-бомб), и отвечает «Архив отклонён проверкой безопасности». Билдер проверяет те же лимиты при сборке.
-
 | Что | Лимит |
 |---|---|
-| сам `.pypy` | 20 МБ |
+| сам `.pypy` (проверяется до скачивания) | 20 МБ |
 | файлов внутри | 300 |
 | один файл после распаковки | 32 МБ |
 | всё после распаковки | 64 МБ |
-| `_pypy_manifest.json` | 256 КБ |
-
-Симлинки внутри архива запрещены. Нужно больше — поправь константы `MAX_*` и в `PypyLoader.py`, и в `pypy_build.py`.
-
-Если в новой версии Heroku пропадёт штатная проверка `_check_pass`, `.lm` ничего не поставит и подскажет `.ulm PypyLoader` (ставить без защиты PypyLoader не станет).
-
-## Очистка старых версий
-
-После каждой установки PypyLoader сам удаляет распакованные папки, на которые не ссылается ни один модуль в `loaded_modules` (старые версии), кроме свежих, младше 10 минут. Вручную:
-
-- `.pypyclean` — удалить все осиротевшие папки сразу;
-- `.pypystatus` — покажет, сколько их накопилось.
-
-Если бот запущен не из `~/Heroku` и в `loaded_modules` нет читаемых `.py`, чистка отказывается работать, чтобы ничего не снести по ошибке.
-
-## Обновление и удаление
-
-- Пересобрал → отправил новый `.pypy` → `.lm`. Класс с тем же именем заменяется; новый пакет получает новый хэш, старая папка удаляется автоочисткой.
-- `.ulm <имя>` выгружает модуль и удаляет shim; папка останется до следующей установки или `.pypyclean`.
-- Чтобы отключить поддержку нативных `.pypy`: `.ulm PypyLoader`. После этого `.lm` снова работает как стоковый (обычные `.py` и wrapper-`.pypy`). Уже установленные нативные модули продолжат работать, т.к. их shim'ы лежат в `loaded_modules`. **Не отключай PypyLoader через togglemod** — команда `.lm` пропадёт, пока модуль выключен; для отката используй именно `.ulm PypyLoader`.
-- PypyLoader можно переустановить/обновить: отправь `PypyLoader.py` и ответь `.lm`.
-
-## Ограничения
-
-- Нативный `.pypy` — zip; стоковый `.lm` без PypyLoader не может его прочитать (получишь `Неверная кодировка модуля` / `bad_unicode`). Поэтому PypyLoader нужно поставить один раз до установки нативных модулей.
-- Нативные `.pypy` ставятся командой `.lm`. Полное имя `.loadmod` и `.dlm` остаются штатными и нативные архивы не понимают.
-- Нативные `.pypy` ставятся файлом через `.lm` и по прямой http/https ссылке через `.pypydlm <url>`. Штатный `.dlm` остаётся для обычных `.py`/wrapper.
-- Один архив = один модуль (любое количество helper-файлов и ассетов).
-- Код архива исполняется с полными правами юзербота — ставь только свои/доверенные архивы.
-- Heroku вычисляет базовую папку от текущей директории (`utils.get_base_dir()` = `os.getcwd() + "/heroku"`), поэтому бота нужно запускать из `~/Heroku`. Иначе `loaded_modules` будет искаться не там.
+| `_pypy_manifest.json` / `revocations.json` | 256 КБ |
 
 ## Тесты
 
-`tests/test_pypy_loader.py` проверяет без подключения к Telegram, через настоящий загрузчик Heroku 2.2.0:
-
-- регистрацию PypyLoader и то, что его `.lm` перекрывает алиас ядра (а `.loadmod` остаётся ядровым);
-- установку нативного `.pypy`: распаковку, генерацию shim, загрузку классов и команд `pypydemo`/`pypyextra`;
-- сохранение shim и его загрузку штатным путём;
-- fallback на старую wrapper-`.pypy`;
-- отказ для «плохого» zip и работу `.pypystatus`.
-
-`tests/test_load.py` проверяет старую wrapper-`.pypy` на стоковом загрузчике.
-
 ```bash
-cd ~/pypy_builder
-PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 python3 tests/test_pypy_loader.py
-PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 python3 tests/test_load.py dist/PypyDemo.wrapper.pypy
-```
+# Офлайн-тесты (Heroku не нужен)
+PYTHONDONTWRITEBYTECODE=1 python3 tests/test_limits.py
 
-Тест ничего не подключает к аккаунту и не меняет `~/Heroku/loaded_modules` (работает во временной папке).
+# Интеграционные тесты с живым загрузчиком Heroku 2.2.0 (Termux)
+PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 /data/data/com.termux/files/usr/bin/python3 tests/test_pypy_loader.py
+PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 /data/data/com.termux/files/usr/bin/python3 tests/test_load.py dist/PypyDemo.wrapper.pypy
+```
 
 ## Файлы
 
-- `pypy_build.py` — билдер (native по умолчанию, wrapper по флагу);
-- `PypyLoader.py` — модуль-установщик нативных `.pypy`;
-- `PypyLoader.wrapper.pypy` — тот же установщик в self-extracting формате (если нужно поставить его через стоковый `.lm` как `.pypy`);
-- `ИНСТРУКЦИЯ.md` — пошаговая инструкция по установке, сборке и передаче модулей;
-- `example/` — пример многофайлового модуля;
-- `dist/PypyDemo.pypy` — собранный нативный пример;
-- `dist/PypyDemo.wrapper.pypy` — собранный wrapper-пример (для стокового Heroku);
-- `tests/test_pypy_loader.py`, `tests/test_load.py` — проверки через настоящий загрузчик;
-- `tests/test_limits.py` — лимиты, очистка, защита; **Heroku не нужен**;
-- `CHANGES.txt` — история изменений (включая 0.4.0 / 1.2.0).
-- Поддерживаются `requirements.txt` (автоперенос в `# requires:`) и `.pypyignore` (исключения при сборке).
+* `pypy_build.py` (v0.5.0) — CLI SDK;
+* `PypyLoader.py` (v1.3.0) и `PypyLoader.wrapper.pypy` — модуль-установщик для Heroku;
+* `assets/` — баннер, логотип, схема архитектуры и схема проверки безопасности;
+* `example/` и `dist/` — демо-модуль с `banner.png`, `icon.png`, `demo.png` и `CHANGELOG.md`;
+* `tests/` — офлайн и интеграционные проверки;
+* `ИНСТРУКЦИЯ.md` и `CHANGES.txt` — руководство и история изменений.

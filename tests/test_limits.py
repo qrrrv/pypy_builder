@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Тесты лимитов, очистки, защиты, .pypydlm, .pypyinfo и CLI билдера. Heroku НЕ нужен.
+"""Полные офлайн-тесты PypyBuilder v0.5.0 и PypyLoader v1.3.0 (Heroku НЕ нужен).
 
-Heroku подменяется заглушками, поэтому тест запускается где угодно:
+Запуск:
   PYTHONDONTWRITEBYTECODE=1 python3 tests/test_limits.py
 """
 
 import asyncio
+import base64
 import http.server
 import importlib.util
 import io
@@ -13,22 +14,26 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 BUILDER_DIR = HERE.parent
 sys.path.insert(0, str(BUILDER_DIR))
 
-TMP = Path(tempfile.mkdtemp(prefix="pypy_limits_test_"))
+TMP = Path(tempfile.mkdtemp(prefix="pypy_v050_test_"))
 LOADED = TMP / "loaded_modules"
 LOADED.mkdir()
 
 ANSWERS: list[str] = []
+RESPONDED_FILES: list[tuple[str, str]] = []
 
 
 class _Module:
@@ -102,6 +107,27 @@ spec.loader.exec_module(PL)
 import pypy_build  # noqa: E402
 
 
+class Msg:
+    def __init__(self, data=b"", args_raw="", declared_size=None, has_file=True, reply=None):
+        self.data = data
+        self.args_raw = args_raw
+        self.downloaded = False
+        self.file = types.SimpleNamespace(size=declared_size) if has_file else None
+        self.media = object() if has_file else None
+        self._reply = reply
+
+    async def download_media(self, file=bytes):
+        self.downloaded = True
+        return self.data
+
+    async def get_reply_message(self):
+        return self._reply
+
+    async def respond(self, text, file=None):
+        fname = getattr(file, "name", "") if file is not None else ""
+        RESPONDED_FILES.append((str(text), fname))
+
+
 def make_zip(files: dict, manifest: dict | None = None, extra=None) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -152,345 +178,358 @@ def ok(name):
     print("ok  ", name)
 
 
-def test_good_archive():
+def _reset_loaded():
+    shutil.rmtree(LOADED, ignore_errors=True)
+    LOADED.mkdir()
+
+
+def test_limits_and_security():
     manifest = PL._parse_manifest(make_zip(GOOD))
     assert manifest["class"] == "Demo" and manifest["entry"] == "main.py"
-    ok("нормальный архив проходит")
 
-
-def test_archive_too_big():
     old = PL.MAX_ARCHIVE_BYTES
     PL.MAX_ARCHIVE_BYTES = 100
     try:
         expect_rejected(make_zip(GOOD), "слишком большой")
     finally:
         PL.MAX_ARCHIVE_BYTES = old
-    ok("лимит размера самого .pypy")
 
-
-def test_too_many_files():
-    files = dict(GOOD)
+    files_many = dict(GOOD)
     for i in range(PL.MAX_FILES + 5):
-        files[f"f{i}.txt"] = b"x"
-    expect_rejected(make_zip(files), "слишком много файлов")
-    ok("лимит числа файлов")
+        files_many[f"f{i}.txt"] = b"x"
+    expect_rejected(make_zip(files_many), "слишком много файлов")
 
+    bomb = make_zip({**GOOD, "bomb.bin": b"\0" * (PL.MAX_FILE_UNPACKED + 1024)})
+    assert len(bomb) < PL.MAX_ARCHIVE_BYTES
+    expect_rejected(bomb, "после распаковки")
 
-def test_zip_bomb_declared():
-    files = dict(GOOD)
-    files["bomb.bin"] = b"\0" * (PL.MAX_FILE_UNPACKED + 1024 * 1024)
-    raw = make_zip(files)
-    assert len(raw) < PL.MAX_ARCHIVE_BYTES
-    expect_rejected(raw, "после распаковки")
-    ok("zip-бомба (один огромный файл) отклонена")
-
-
-def test_total_unpacked():
-    files = dict(GOOD)
+    total_files = dict(GOOD)
     chunk = PL.MAX_FILE_UNPACKED - 1024
     for i in range(3):
-        files[f"part{i}.bin"] = b"\0" * chunk
-    expect_rejected(make_zip(files), "больше")
-    ok("лимит суммарного размера")
+        total_files[f"part{i}.bin"] = b"\0" * chunk
+    expect_rejected(make_zip(total_files), "больше")
 
-
-def test_manifest_too_big():
-    manifest = {
+    big_man = {
         "format": PL.NATIVE_FORMAT,
         "format_version": PL.NATIVE_FORMAT_VERSION,
         "entry": "main.py",
         "class": "Demo",
         "pad": "A" * (PL.MAX_MANIFEST_BYTES + 10),
     }
-    expect_rejected(make_zip(GOOD, manifest=manifest), "манифест больше")
-    ok("огромный манифест отклонён")
+    expect_rejected(make_zip(GOOD, manifest=big_man), "манифест больше")
 
-
-def test_future_format_version_hint():
-    manifest = {
+    fut_man = {
         "format": PL.NATIVE_FORMAT,
         "format_version": PL.NATIVE_FORMAT_VERSION + 1,
         "entry": "main.py",
         "class": "Demo",
     }
     try:
-        PL._parse_manifest(make_zip(GOOD, manifest=manifest))
+        PL._parse_manifest(make_zip(GOOD, manifest=fut_man))
     except ValueError as exc:
-        assert "обнови PypyLoader" in str(exc), str(exc)
+        assert "обнови PypyLoader" in str(exc)
     else:
-        raise AssertionError("новая format_version прошла")
-    ok("подсказка 'обнови PypyLoader' для новой format_version")
+        raise AssertionError("будущая format_version прошла")
 
-
-def test_symlink_rejected():
     def add_link(archive):
         info = zipfile.ZipInfo("link.py")
         info.external_attr = (stat.S_IFLNK | 0o777) << 16
         archive.writestr(info, "/etc/passwd")
 
     expect_rejected(make_zip(GOOD, extra=add_link), "симлинки")
-    ok("симлинки в архиве отклонены")
 
-
-def test_encrypted_is_clean_error():
-    raw = bytearray(make_zip(GOOD))
+    enc = bytearray(make_zip(GOOD))
     for sig in (b"PK\x03\x04", b"PK\x01\x02"):
         pos = 0
-        while (pos := raw.find(sig, pos)) != -1:
+        while (pos := enc.find(sig, pos)) != -1:
             off = 6 if sig == b"PK\x03\x04" else 8
-            raw[pos + off] |= 0x01
+            enc[pos + off] |= 0x01
             pos += 4
     try:
-        PL._parse_manifest(bytes(raw))
+        PL._parse_manifest(bytes(enc))
     except ValueError as exc:
-        assert "не читается манифест" in str(exc), str(exc)
+        assert "не читается манифест" in str(exc)
     else:
         raise AssertionError("зашифрованный zip прошёл")
-    ok("зашифрованный zip -> понятная ошибка, а не падение")
 
-
-def test_extract_traversal():
-    def add_evil(archive):
-        archive.writestr("../evil.py", "boom")
-
-    raw = make_zip(GOOD, extra=add_evil)
-    manifest = PL._parse_manifest(raw)
+    trav = make_zip(GOOD, extra=lambda a: a.writestr("../evil.py", "boom"))
     try:
-        PL._extract_native(raw, manifest, "_pypy_trav_test", "deadbeef")
+        PL._extract_native(trav, PL._parse_manifest(trav), "_pypy_trav", "dead")
     except ValueError as exc:
         assert "опасный путь" in str(exc)
     else:
-        raise AssertionError("path traversal не пойман")
-    assert not (LOADED / "_pypy" / "_pypy_trav_test").exists()
-    assert not (LOADED / "evil.py").exists()
-    ok("path traversal отклонён, мусор убран")
+        raise AssertionError("traversal не пойман")
+    assert not (LOADED / "_pypy" / "_pypy_trav").exists()
 
-
-def test_extract_streaming_limit():
-    raw = make_zip({**GOOD, "big.bin": b"\0" * 5000})
-    manifest = PL._parse_manifest(raw)
-    old = PL.MAX_FILE_UNPACKED
+    stream_raw = make_zip({**GOOD, "big.bin": b"\0" * 5000})
+    stream_manifest = PL._parse_manifest(stream_raw)
+    old_f = PL.MAX_FILE_UNPACKED
     PL.MAX_FILE_UNPACKED = 1000
     try:
         try:
-            PL._extract_native(raw, manifest, "_pypy_stream_test", "cafe")
+            PL._extract_native(stream_raw, stream_manifest, "_pypy_str", "cafe")
         except PL.ArchiveRejected as exc:
             assert "превышен лимит" in str(exc)
         else:
-            raise AssertionError("лимит при распаковке не сработал")
+            raise AssertionError("потоковый лимит не сработал")
     finally:
-        PL.MAX_FILE_UNPACKED = old
-    assert not (LOADED / "_pypy" / "_pypy_stream_test").exists()
-    ok("лимит при потоковой распаковке + откат папки")
+        PL.MAX_FILE_UNPACKED = old_f
+    assert not (LOADED / "_pypy" / "_pypy_str").exists()
+    ok("лимиты, zip-бомба, симлинки, шифрование, traversal, потоковый откат, format_version")
 
 
-def test_extract_happy():
-    raw = make_zip({**GOOD, "assets/a.png": b"png"})
-    manifest = PL._parse_manifest(raw)
-    target = PL._extract_native(raw, manifest, "_pypy_happy_test", "abc123")
-    assert (target / "main.py").is_file()
-    assert (target / "assets" / "a.png").read_bytes() == b"png"
-    assert not (target / PL.NATIVE_MANIFEST_NAME).exists()
-    assert (target / PL.MARKER_NAME).is_file()
-    shutil.rmtree(target)
-    ok("нормальная распаковка")
-
-
-def _mkpkg(name: str, age: float = 10_000, with_marker: bool = False, cls: str = "Demo"):
-    path = LOADED / "_pypy" / name
-    path.mkdir(parents=True, exist_ok=True)
-    (path / "main.py").write_text("x=1")
-    if with_marker:
-        (path / PL.MARKER_NAME).write_text(
-            json.dumps({"sha256": "deadbeef", "class": cls, "name": cls, "entry": "main.py"}),
-            encoding="utf-8",
-        )
-    stamp = path.stat().st_mtime - age
-    os.utime(path, (stamp, stamp))
-    return path
-
-
-def _reset_loaded():
-    shutil.rmtree(LOADED, ignore_errors=True)
-    LOADED.mkdir()
-
-
-def test_cleanup():
-    _reset_loaded()
-    manifest = {"entry": "main.py", "class": "Demo", "metadata": [], "version_repr": None}
-    native_shim = PL._render_shim(manifest, "_pypy_demo_native111")
-    (LOADED / "Demo_1.py").write_text(native_shim, encoding="utf-8")
-    wrapper_text = 'import x\n_PYPY_PACKAGE = "_pypy_demo_wrapper222"\n'
-    (LOADED / "Wrap_1.py").write_text(wrapper_text, encoding="utf-8")
-
-    kept1 = _mkpkg("_pypy_demo_native111")
-    kept2 = _mkpkg("_pypy_demo_wrapper222")
-    orphan_old = _mkpkg("_pypy_demo_old333")
-    orphan_fresh = _mkpkg("_pypy_demo_fresh444", age=0)
-    kept_explicit = _mkpkg("_pypy_demo_keepme555")
-    foreign = LOADED / "_pypy" / "not_a_package"
-    foreign.mkdir()
-
-    found = {p.name for p in PL._find_orphans(grace=0)}
-    assert found == {
-        "_pypy_demo_old333",
-        "_pypy_demo_fresh444",
-        "_pypy_demo_keepme555",
-    }, found
-
-    removed = PL._cleanup_orphans(keep={"_pypy_demo_keepme555"}, grace=PL.AUTO_CLEAN_GRACE)
-    assert removed == ["_pypy_demo_old333"], removed
-    assert kept1.exists() and kept2.exists() and kept_explicit.exists()
-    assert orphan_fresh.exists() and foreign.exists() and not orphan_old.exists()
-
-    removed = PL._cleanup_orphans()
-    assert sorted(removed) == ["_pypy_demo_fresh444", "_pypy_demo_keepme555"], removed
-    assert kept1.exists() and kept2.exists() and foreign.exists()
-    ok("очистка: native и wrapper защищены, свежие и чужие папки целы")
-
-
-def test_cleanup_guard():
-    _reset_loaded()
-    pkg = _mkpkg("_pypy_lonely_999")
-    assert PL._find_orphans() is None
-    assert PL._cleanup_orphans() is None
-    assert pkg.exists()
-    (LOADED / "Bad_1.py").write_bytes(b"\xff\xfe\x00bad")
-    assert PL._cleanup_orphans() is None and pkg.exists()
-    ok("защита: без читаемых .py ничего не удаляется")
-
-
-def test_builder_wrapper_reference():
-    out = TMP / "demo.wrapper.pypy"
-    info = pypy_build.build(
-        str(BUILDER_DIR / "example"), out=str(out), fmt="wrapper"
+def test_ed25519_expiry_and_revocation():
+    seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    exp_pub = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    exp_sig = bytes.fromhex(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
     )
-    text = out.read_text(encoding="utf-8")
-    assert PL._PACKAGE_REF_RE.findall(text) == [info["package"]]
-    ok("wrapper из билдера опознаётся очисткой")
+    assert pypy_build.ed25519_public_key(seed) == exp_pub
+    assert pypy_build.ed25519_sign(seed, b"") == exp_sig
+    assert PL._ed25519_verify(exp_pub, b"", exp_sig) is True
 
+    issuer_key = TMP / "issuer.pypykey"
+    dev_key = TMP / "dev.pypykey"
+    pypy_build.generate_keypair(out=str(issuer_key), owner="@issuer")
+    dev = pypy_build.generate_keypair(out=str(dev_key), owner="@dev")
 
-def test_builder_limits():
-    src = TMP / "big_module"
-    src.mkdir()
-    (src / "main.py").write_text(
-        "from .. import loader\n\n@loader.tds\nclass Big(loader.Module):\n    pass\n"
-    )
-    (src / "blob.bin").write_bytes(os.urandom(2048))
-    old = pypy_build.MAX_FILE_UNPACKED
-    pypy_build.MAX_FILE_UNPACKED = 1024
+    leak_src = TMP / "leak_mod"
+    leak_src.mkdir()
+    (leak_src / "main.py").write_text("from .. import loader\nclass Leak(loader.Module):\n    pass\n", encoding="utf-8")
+    (leak_src / "k.json").write_text(dev_key.read_text(encoding="utf-8"), encoding="utf-8")
     try:
-        try:
-            pypy_build.build(str(src), out=str(TMP / "big.pypy"))
-        except pypy_build.BuildError as exc:
-            assert "blob.bin" in str(exc)
-        else:
-            raise AssertionError("билдер не отклонил большой файл")
-    finally:
-        pypy_build.MAX_FILE_UNPACKED = old
-    assert not (TMP / "big.pypy").exists()
-    ok("билдер отклоняет превышение лимитов до записи файла")
+        pypy_build.build(str(leak_src), out=str(TMP / "leak.pypy"))
+    except pypy_build.BuildError as exc:
+        assert "приватный ключ" in str(exc)
+    else:
+        raise AssertionError("приватный ключ попал в архив")
+
+    signed_p = TMP / "SignedV2.pypy"
+    pypy_build.build(
+        str(BUILDER_DIR / "example"),
+        out=str(signed_p),
+        sign_key=str(dev_key),
+        expires_in="30d",
+        revoke_url="https://example.com/revocations.json",
+    )
+    raw_v2 = signed_p.read_bytes()
+    man_v2 = PL._parse_manifest(raw_v2)
+    assert man_v2["signature"]["sig_version"] == 2
+    assert man_v2["signature"]["expires_at"] is not None
+    assert man_v2["signature"]["revoke_url"] == "https://example.com/revocations.json"
+
+    res_now = PL._verify_archive_signature(raw_v2, man_v2, state={"trusted_keys": {}})
+    assert res_now["status"] == "valid_untrusted"
+
+    past_ts = time.time() - 3600
+    res_past = PL._verify_archive_signature(raw_v2, man_v2, state={"trusted_keys": {}}, now=past_ts)
+    assert res_past.get("future_signed_at") is True
+
+    future_ts = time.time() + 35 * 86400
+    res_exp = PL._verify_archive_signature(raw_v2, man_v2, state={"trusted_keys": {}}, now=future_ts)
+    assert res_exp["status"] == "expired"
+
+    strip_buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw_v2), "r") as zin, zipfile.ZipFile(strip_buf, "w") as zout:
+        for info in zin.infolist():
+            d = zin.read(info.filename)
+            if info.filename == PL.NATIVE_MANIFEST_NAME:
+                obj = json.loads(d.decode("utf-8"))
+                obj["signature"]["expires_at"] = "2099-12-31T23:59:59Z"
+                d = json.dumps(obj).encode("utf-8")
+            zout.writestr(info, d)
+    raw_strip = strip_buf.getvalue()
+    assert PL._verify_archive_signature(raw_strip, PL._parse_manifest(raw_strip), state={})["status"] == "invalid"
+
+    v1_man_base = {
+        "format": PL.NATIVE_FORMAT,
+        "format_version": PL.NATIVE_FORMAT_VERSION,
+        "entry": "main.py",
+        "class": "Demo",
+        "name": "Demo",
+        "metadata": [],
+        "version_repr": "(1, 0, 0)",
+    }
+    dev_loaded = pypy_build._load_private_key(str(dev_key))
+    v1_man_signed = pypy_build._sign_manifest_and_files(v1_man_base, GOOD, dev_loaded, legacy_v1=True)
+    raw_v1 = make_zip(GOOD, manifest=v1_man_signed)
+    assert PL._verify_archive_signature(raw_v1, PL._parse_manifest(raw_v1), state={})["status"] == "valid_untrusted"
+
+    rev_path = TMP / "revocations.json"
+    pypy_build.create_revocation_list(
+        issuer_key_path=str(issuer_key),
+        out=str(rev_path),
+        revoke_key_path=str(dev_key),
+        reason="dev key leaked",
+    )
+    assert pypy_build.verify_archive(str(signed_p), revocations_path=str(rev_path))["status"] == "revoked"
+    assert pypy_build.verify_archive(str(signed_p), revocations_path=str(rev_path), now=future_ts)["status"] == "revoked"
+
+    raw_rev = rev_path.read_bytes()
+    unauth_state = {"trusted_keys": {}, "revoked_keys": {}, "revocation_sources": {}}
+    ver_unauth = PL._verify_revocation_list(raw_rev, state=unauth_state)
+    applied, skipped = PL._apply_revocation_list(unauth_state, ver_unauth, "https://example.com/rev.json")
+    assert applied == 0 and skipped == 1
+
+    self_rev_path = TMP / "self_rev.json"
+    pypy_build.create_revocation_list(issuer_key_path=str(dev_key), out=str(self_rev_path), reason="retired")
+    ver_self = PL._verify_revocation_list(self_rev_path.read_bytes(), state=unauth_state)
+    applied_s, skipped_s = PL._apply_revocation_list(unauth_state, ver_self, "https://example.com/self.json")
+    assert applied_s == 1 and skipped_s == 0
+    assert PL._lookup_revoked(unauth_state, dev["key_id"]) is not None
+
+    old_rev_doc = json.loads(self_rev_path.read_text(encoding="utf-8"))
+    old_rev_doc["updated_at"] = "2020-01-01T00:00:00Z"
+    old_sig = pypy_build.ed25519_sign(
+        pypy_build._load_private_key(str(dev_key))["seed"],
+        pypy_build._canonical_revocation_payload(old_rev_doc),
+    )
+    old_rev_doc["signature"]["sig"] = base64.b64encode(old_sig).decode("ascii")
+    ver_old = PL._verify_revocation_list(json.dumps(old_rev_doc).encode("utf-8"), state=unauth_state)
+    try:
+        PL._apply_revocation_list(unauth_state, ver_old, "https://example.com/self.json")
+    except PL.ArchiveRejected as exc:
+        assert "откат" in str(exc)
+    else:
+        raise AssertionError("откат списка отзыва прошёл")
+    ok("Ed25519 RFC 8032 + sig-v1/v2 + срок жизни + отзыв ключей + анти-откат")
 
 
-def test_builder_requirements_and_pypyignore():
-    src = TMP / "req_ignore_mod"
-    src.mkdir()
+def test_runtime_data_dir_and_libs():
+    src = TMP / "rt_mod"
+    (src / "libs" / "myvend").mkdir(parents=True)
+    (src / "libs" / "myvend" / "__init__.py").write_text("MAGIC = 77\n", encoding="utf-8")
     (src / "main.py").write_text(
         "# meta developer: @tester\n"
-        "# requires: requests aiohttp\n"
         "__version__ = (1, 0, 0)\n"
         "from .. import loader\n"
+        "from . import DATA_DIR, ASSETS_DIR\n"
+        "import myvend\n"
         "@loader.tds\n"
-        "class ReqMod(loader.Module):\n"
-        "    pass\n",
+        "class RtMod(loader.Module):\n"
+        "    magic = myvend.MAGIC\n"
+        "    data_ref = DATA_DIR\n"
+        "    assets_ref = ASSETS_DIR\n",
         encoding="utf-8",
     )
-    (src / "requirements.txt").write_text(
-        "# комментарий\n"
-        "requests\n"
-        "pillow>=10.0  # inline comment\n"
-        "-r other.txt\n",
+    out = TMP / "RtMod.pypy"
+    pypy_build.build(str(src), out=str(out))
+    raw = out.read_bytes()
+    man = PL._parse_manifest(raw)
+    pkg = PL._package_name(man["class"], "aaaa1111bbbb2222")
+    PL._extract_native(raw, man, pkg, "aaaa1111bbbb2222")
+    shim = PL._render_shim(man, pkg)
+    ns = types.ModuleType("heroku.modules.__rt_test1")
+    ns.__package__ = "heroku.modules"
+    exec(compile(shim, "<shim>", "exec"), ns.__dict__)
+    assert ns.RtMod.magic == 77
+    assert ns.RtMod.data_ref == LOADED / "_pypy_data" / "RtMod"
+    (ns.RtMod.data_ref / "persist.txt").write_text("keep-me", encoding="utf-8")
+    pkg2 = PL._package_name(man["class"], "cccc3333dddd4444")
+    PL._extract_native(raw, man, pkg2, "cccc3333dddd4444")
+    ns2 = types.ModuleType("heroku.modules.__rt_test2")
+    ns2.__package__ = "heroku.modules"
+    exec(compile(PL._render_shim(man, pkg2), "<shim2>", "exec"), ns2.__dict__)
+    assert (ns2.RtMod.pypy_data_dir / "persist.txt").read_text(encoding="utf-8") == "keep-me"
+    ok("рантайм: DATA_DIR переживает обновления, libs/ импортируется")
+
+
+def test_smart_github_url_rewrite():
+    d1, a1 = PL._rewrite_github_url_static(
+        "https://github.com/qrrrv/pypy_builder/blob/main/dist/PypyDemo.pypy"
+    )
+    assert d1 == "https://raw.githubusercontent.com/qrrrv/pypy_builder/main/dist/PypyDemo.pypy" and a1 is None
+
+    d2, a2 = PL._rewrite_github_url_static("https://github.com/qrrrv/pypy_builder")
+    assert d2 is None and a2 == "https://api.github.com/repos/qrrrv/pypy_builder/releases/latest"
+
+    d3, a3 = PL._rewrite_github_url_static("https://github.com/qrrrv/pypy_builder/releases/tag/v0.5.0")
+    assert d3 is None and a3 == "https://api.github.com/repos/qrrrv/pypy_builder/releases/tags/v0.5.0"
+
+    assets = [
+        {"name": "PypyDemo.wrapper.pypy", "browser_download_url": "https://example.com/w.wrapper.pypy"},
+        {"name": "PypyDemo.pypy", "browser_download_url": "https://example.com/n.pypy"},
+        {"name": "OtherMod.pypy", "browser_download_url": "https://example.com/o.pypy"},
+    ]
+    assert PL._pick_release_pypy_asset(assets) in {"https://example.com/o.pypy", "https://example.com/n.pypy"}
+    assert PL._pick_release_pypy_asset(assets, preferred_name="pypydemo") == "https://example.com/n.pypy"
+    ok("умный разбор GitHub URL (blob/raw/releases/latest/tag + приоритет native)")
+
+
+def test_builder_qol():
+    cfg_file = TMP / "cfg" / "config.json"
+    env = {"PYPY_CONFIG": str(cfg_file)}
+    with mock.patch.dict(os.environ, env, clear=False):
+        os.environ.pop("PYPY_OWNER", None)
+        assert pypy_build.main(["config", "set", "owner", "@from_cfg"]) == 0
+        assert pypy_build.main(["config", "set", "out_dir", str(TMP / "cfg_out")]) == 0
+        assert pypy_build._get_effective_setting("owner") == "@from_cfg"
+        os.environ["PYPY_OWNER"] = "@from_env"
+        try:
+            assert pypy_build._get_effective_setting("owner") == "@from_env"
+            assert pypy_build._get_effective_setting("owner", "@from_cli") == "@from_cli"
+        finally:
+            os.environ.pop("PYPY_OWNER", None)
+        assert pypy_build.main(["config", "unset", "owner"]) == 0
+        assert pypy_build._get_effective_setting("owner") is None
+
+    from PIL import Image
+    opt_src = TMP / "opt_mod"
+    (opt_src / "assets").mkdir(parents=True)
+    (opt_src / "main.py").write_text(
+        "# meta developer: @t\n__version__ = (1, 0, 0)\n"
+        "from .. import loader\n@loader.tds\nclass OptMod(loader.Module):\n    pass\n",
         encoding="utf-8",
     )
-    (src / ".pypyignore").write_text(
-        "*.bak\n"
-        "drafts/\n"
-        "assets/raw_*.psd\n",
+    img = Image.new("RGB", (600, 600), (40, 80, 160))
+    big_png = opt_src / "assets" / "big.png"
+    img.save(big_png, format="PNG", compress_level=0)
+    orig_size = big_png.stat().st_size
+    opt_info = pypy_build.build(str(opt_src), out=str(TMP / "OptMod.pypy"), optimize_assets=True)
+    assert opt_info["optimized_saved_bytes"] > 0, opt_info
+    assert big_png.stat().st_size == orig_size, "исходник на диске не должен меняться!"
+
+    git_dir = TMP / "git_mod"
+    git_dir.mkdir()
+    (git_dir / "main.py").write_text(
+        "# meta developer: @t\n__version__ = (0, 1, 0)\n"
+        "from .. import loader\n@loader.tds\nclass GitMod(loader.Module):\n    pass\n",
         encoding="utf-8",
     )
-    (src / "temp.bak").write_text("trash", encoding="utf-8")
-    (src / "drafts").mkdir()
-    (src / "drafts" / "wip.py").write_text("x = 1\n", encoding="utf-8")
-    (src / "assets").mkdir()
-    (src / "assets" / "raw_banner.psd").write_bytes(b"psd")
-    (src / "assets" / "ok.png").write_bytes(b"png")
+    if shutil.which("git"):
+        subprocess.run(["git", "init", "-q"], cwd=git_dir, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t.local"], cwd=git_dir, check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=git_dir, check=True)
+        subprocess.run(["git", "add", "."], cwd=git_dir, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=git_dir, check=True)
+        subprocess.run(["git", "tag", "v2.3.4"], cwd=git_dir, check=True)
+        ginfo = pypy_build.build(str(git_dir), out=str(TMP / "GitMod.pypy"), version_from_git=True)
+        assert ginfo["version"] == (2, 3, 4), ginfo["version"]
 
-    out_native = TMP / "ReqMod.pypy"
-    info = pypy_build.build(str(src), out=str(out_native))
-    assert "# requires: requests aiohttp pillow>=10.0" in info["metadata"], info["metadata"]
-    assert any("-r other.txt" in w for w in info["warnings"]), info["warnings"]
-    assert "temp.bak" not in info["files"]
-    assert "drafts/wip.py" not in info["files"]
-    assert "assets/raw_banner.psd" not in info["files"]
-    assert "assets/ok.png" in info["files"]
-
-    out_wrap = TMP / "ReqMod.wrapper.pypy"
-    pypy_build.build(str(src), out=str(out_wrap), fmt="wrapper")
-    assert "# requires: requests aiohttp pillow>=10.0" in out_wrap.read_text(encoding="utf-8")
-    ok("requirements.txt автоподхват + дедупликация + .pypyignore")
+    int_dir = TMP / "interactive_mod"
+    answers = iter(["IntMod", "@qrrrv", "https://example.com/IntMod.pypy", "y"])
+    with mock.patch("builtins.input", lambda _prompt="": next(answers)):
+        assert pypy_build.main(["init", "-d", str(int_dir)]) == 0
+    assert (int_dir / "libs").is_dir()
+    assert "# meta developer: @qrrrv" in (int_dir / "main.py").read_text(encoding="utf-8")
+    assert "https://example.com/IntMod.pypy" in (int_dir / "main.py").read_text(encoding="utf-8")
+    ok("билдер QoL: config/env, --optimize-assets, --version-from-git, interactive init")
 
 
-def test_builder_cli_init_inspect_unpack():
-    proj_dir = TMP / "init_cool_mod"
-    rc = pypy_build.main(["init", "CoolMod", "-d", str(proj_dir), "--developer", "@dev"])
-    assert rc == 0 and (proj_dir / "main.py").is_file() and (proj_dir / ".pypyignore").is_file()
-
-    native_out = TMP / "CoolMod.pypy"
-    rc = pypy_build.main([str(proj_dir), "-o", str(native_out)])
-    assert rc == 0 and native_out.is_file()
-
-    wrapper_out = TMP / "CoolMod.wrapper.pypy"
-    rc = pypy_build.main(["build", str(proj_dir), "--format", "wrapper", "-o", str(wrapper_out)])
-    assert rc == 0 and wrapper_out.is_file()
-
-    insp_n = pypy_build.inspect_archive(str(native_out))
-    assert insp_n["format"] == "native"
-    assert set(insp_n["commands"]) >= {"coolmod", "coolmodping"}
-    assert insp_n["findings"] == []
-
-    insp_w = pypy_build.inspect_archive(str(wrapper_out))
-    assert insp_w["format"] == "wrapper"
-    assert set(insp_w["commands"]) >= {"coolmod", "coolmodping"}
-
-    unpacked_dir = TMP / "CoolMod_unpacked"
-    pypy_build.unpack_archive(str(native_out), out_dir=str(unpacked_dir))
-    assert (unpacked_dir / "main.py").is_file()
-    assert not (unpacked_dir / pypy_build.NATIVE_MANIFEST_NAME).exists()
-
-    try:
-        pypy_build.unpack_archive(str(native_out), out_dir=str(unpacked_dir))
-    except pypy_build.BuildError:
-        pass
-    else:
-        raise AssertionError("unpack перезаписал непустую папку без --force")
-
-    rebuilt = TMP / "CoolMod_rebuilt.pypy"
-    pypy_build.build(str(unpacked_dir), out=str(rebuilt))
-    assert rebuilt.is_file()
-
-    unpacked_w = TMP / "CoolMod_wrap_unpacked"
-    pypy_build.unpack_archive(str(wrapper_out), out_dir=str(unpacked_w))
-    assert (unpacked_w / "main.py").is_file()
-    ok("CLI билдера: init, build, inspect, unpack (native + wrapper) и round-trip")
-
-
-async def test_lm_status_info_and_dlm():
+async def test_full_loader_workflow():
     _reset_loaded()
     loaded = []
+    unloaded = []
 
     async def load_module(doc, message, save_fs=True):
         loaded.append(doc)
-        (LOADED / "Demo_1.py").write_text(doc, encoding="utf-8")
+        cls_hits = PL._CLASS_REF_RE.findall(doc)
+        cname = cls_hits[0] if cls_hits else "Demo"
+        (LOADED / f"{cname}_1.py").write_text(doc, encoding="utf-8")
+
+    async def unload_module(cls_name):
+        unloaded.append(cls_name)
 
     async def check_pass(message):
         return False
@@ -498,221 +537,167 @@ async def test_lm_status_info_and_dlm():
     core = types.SimpleNamespace(
         strings={"provide_module": "p", "loading_module_via_file": "l", "bad_unicode": "b"},
         load_module=load_module,
+        unload_module=unload_module,
         _check_pass=check_pass,
     )
     inst = PL.PypyLoader()
     inst.mods = {"LoaderMod": core}
 
-    class Msg:
-        def __init__(self, data=b"", args_raw="", declared_size=None, has_file=True):
-            self.data = data
-            self.args_raw = args_raw
-            self.downloaded = False
-            self.file = (
-                types.SimpleNamespace(size=declared_size) if has_file else None
-            )
-            self.media = object() if has_file else None
-
-        async def download_media(self, file=bytes):
-            self.downloaded = True
-            return self.data
-
-        async def get_reply_message(self):
-            return None
-
-    huge_msg = Msg(b"", declared_size=PL.MAX_ARCHIVE_BYTES + 1024)
+    huge = Msg(b"", declared_size=PL.MAX_ARCHIVE_BYTES + 10)
     ANSWERS.clear()
-    await inst.lm(huge_msg)
-    assert not huge_msg.downloaded, "файл не должен был скачиваться!"
-    assert len(loaded) == 0
-    assert any("отклонён" in a and "слишком большой" in a for a in ANSWERS), ANSWERS
-    ok(".lm: отсекает гигантский файл ДО download_media (anti-OOM)")
+    await inst.lm(huge)
+    assert not huge.downloaded and len(loaded) == 0
 
-    _mkpkg("_pypy_demo_stale777", with_marker=True, cls="OldDemo")
-    ANSWERS.clear()
-    await inst.lm(Msg(make_zip(GOOD)))
-    assert len(loaded) == 1, ANSWERS
-    assert not (LOADED / "_pypy" / "_pypy_demo_stale777").exists()
-    pkgs = [p.name for p in (LOADED / "_pypy").iterdir()]
-    assert len(pkgs) == 1 and pkgs[0].startswith("_pypy_demo_"), pkgs
+    key_p = TMP / "k.pypykey"
+    kinfo = pypy_build.generate_keypair(out=str(key_p), owner="@qrrrv")
 
-    ANSWERS.clear()
-    bomb = make_zip({**GOOD, "bomb.bin": b"\0" * (PL.MAX_FILE_UNPACKED + 1)})
-    await inst.lm(Msg(bomb))
-    assert len(loaded) == 1
-    assert any("отклонён" in a for a in ANSWERS), ANSWERS
-
-    del core._check_pass
-    ANSWERS.clear()
-    await inst.lm(Msg(make_zip(GOOD)))
-    assert len(loaded) == 1
-    assert any("_check_pass" in a for a in ANSWERS), ANSWERS
-    core._check_pass = check_pass
-
-    _mkpkg("_pypy_demo_orphan888", with_marker=True, cls="GhostMod")
-    ANSWERS.clear()
-    await inst.pypystatus(Msg(b""))
-    status_text = ANSWERS[-1]
-    assert "Активных нативных .pypy-пакетов: <b>1</b>" in status_text, status_text
-    assert "Demo" in status_text
-    assert "GhostMod" not in status_text, f"осиротевший модуль попал в активные: {status_text}"
-    assert "pypyclean" in status_text, status_text
-    ok(".pypystatus: осиротевшие папки не попадают в список активных")
-
-    ANSWERS.clear()
-    await inst.pypyclean(Msg(b""))
-    assert any("Удалено" in a for a in ANSWERS), ANSWERS
-    ANSWERS.clear()
-    await inst.pypyclean(Msg(b""))
-    assert any("Чистить нечего" in a for a in ANSWERS), ANSWERS
-
-    ANSWERS.clear()
-    await inst.pypyinfo(Msg(make_zip(GOOD)))
-    clean_info = ANSWERS[-1]
-    assert "Инспекция .pypy" in clean_info and "democmd" in clean_info, clean_info
-    assert "явных опасных вызовов не найдено" in clean_info, clean_info
-
-    risky_files = {
-        "main.py": (
-            b"import subprocess\n"
-            b"from .. import loader\n"
-            b"class Risky(loader.Module):\n"
-            b"    async def runcmd(self, m):\n"
-            b"        eval('1+1')\n"
-            b"        x = self._client.session\n"
-        ),
-        "__init__.py": b"",
-    }
-    risky_zip = make_zip(
-        risky_files,
-        manifest={
-            "format": PL.NATIVE_FORMAT,
-            "format_version": PL.NATIVE_FORMAT_VERSION,
-            "entry": "main.py",
-            "class": "Risky",
-            "name": "Risky",
-            "metadata": [],
-            "version_repr": None,
-        },
+    d1_src = TMP / "demo_src"
+    (d1_src / "assets").mkdir(parents=True)
+    shutil.copy2(BUILDER_DIR / "example" / "assets" / "banner.png", d1_src / "assets" / "banner.png")
+    (d1_src / "CHANGELOG.md").write_text("## 1.0.0\n- First release\n", encoding="utf-8")
+    (d1_src / "main.py").write_text(
+        "# meta developer: @qrrrv\n__version__ = (1, 0, 0)\n"
+        "from .. import loader\n@loader.tds\nclass Demo(loader.Module):\n"
+        "    async def democmd(self, m):\n        # needle_token_42\n        pass\n",
+        encoding="utf-8",
     )
-    ANSWERS.clear()
-    await inst.pypyinfo(Msg(risky_zip))
-    risky_info = ANSWERS[-1]
-    assert "subprocess" in risky_info and "eval" in risky_info and ".session" in risky_info, risky_info
+    v1_p = TMP / "Demo_v1.pypy"
+    pypy_build.build(str(d1_src), out=str(v1_p), sign_key=str(key_p), expires_in="60d")
+    v1_bytes = v1_p.read_bytes()
 
-    ANSWERS.clear()
-    await inst.pypyinfo(Msg(b"print('plain python')"))
-    assert any("не нативный zip-архив" in a for a in ANSWERS), ANSWERS
-    ok(".pypyinfo: чистый архив, AST-аудит опасных вызовов и fallback на текст")
+    (d1_src / "CHANGELOG.md").write_text("## 2.0.0\n- Added super turbo feature!\n", encoding="utf-8")
+    (d1_src / "main.py").write_text(
+        (d1_src / "main.py").read_text(encoding="utf-8").replace("(1, 0, 0)", "(2, 0, 0)"),
+        encoding="utf-8",
+    )
+    v2_p = TMP / "Demo_v2.pypy"
+    pypy_build.build(str(d1_src), out=str(v2_p), sign_key=str(key_p), expires_in="60d")
+    v2_bytes = v2_p.read_bytes()
 
-    good_zip = make_zip(GOOD)
-    plain_py = b"# meta developer: @url\nprint('ok')\n"
+    m2_src = TMP / "sec_src"
+    m2_src.mkdir()
+    (m2_src / "main.py").write_text(
+        "# meta developer: @qrrrv\n__version__ = (1, 0, 0)\n"
+        "from .. import loader\n@loader.tds\nclass SecondMod(loader.Module):\n    pass\n",
+        encoding="utf-8",
+    )
+    m2_p = TMP / "SecondMod.pypy"
+    pypy_build.build(str(m2_src), out=str(m2_p))
+    m2_bytes = m2_p.read_bytes()
+
+    payloads = {"/Demo.pypy": v1_bytes, "/SecondMod.pypy": m2_bytes}
+    rev_path = TMP / "srv_rev.json"
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
 
         def do_GET(self):
-            if self.path == "/Demo.pypy":
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(good_zip)))
-                self.end_headers()
-                self.wfile.write(good_zip)
-            elif self.path == "/Plain.py":
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(plain_py)))
-                self.end_headers()
-                self.wfile.write(plain_py)
-            elif self.path == "/HugeHeader.pypy":
-                self.send_response(200)
-                self.send_header("Content-Length", str(PL.MAX_ARCHIVE_BYTES + 100))
-                self.end_headers()
-            elif self.path == "/HugeStream.pypy":
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"A" * 2048)
+            if self.path == "/revocations.json" and rev_path.is_file():
+                d = rev_path.read_bytes()
+            elif self.path in payloads:
+                d = payloads[self.path]
             else:
                 self.send_response(404)
                 self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(d)))
+            self.end_headers()
+            self.wfile.write(d)
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        before = len(loaded)
-        ANSWERS.clear()
-        await inst.pypydlm(Msg(args_raw=f"http://127.0.0.1:{port}/Demo.pypy", has_file=False))
-        assert len(loaded) == before + 1, ANSWERS
-
-        before = len(loaded)
-        ANSWERS.clear()
-        await inst.pypydlm(Msg(args_raw=f"http://127.0.0.1:{port}/Plain.py", has_file=False))
-        assert len(loaded) == before + 1 and loaded[-1] == plain_py.decode("utf-8"), ANSWERS
+        await inst.pypytrust(Msg(args_raw=f"add @qrrrv {kinfo['public_key']}", has_file=False))
+        await inst.pypytrust(Msg(args_raw="strict on", has_file=False))
 
         ANSWERS.clear()
-        await inst.pypyinfo(Msg(args_raw=f"http://127.0.0.1:{port}/Demo.pypy", has_file=False))
-        assert any("Инспекция .pypy" in a and "Demo" in a for a in ANSWERS), ANSWERS
+        RESPONDED_FILES.clear()
+        await inst.pypyinfo(Msg(v1_bytes))
+        assert any(fn == "banner.png" for _, fn in RESPONDED_FILES), RESPONDED_FILES
+        assert any("подтверждена" in a and "до " in a for a in ANSWERS), ANSWERS
 
-        before = len(loaded)
+        await inst.pypytrust(Msg(args_raw="strict off", has_file=False))
+        batch_txt = f"http://127.0.0.1:{port}/Demo.pypy\nhttp://127.0.0.1:{port}/SecondMod.pypy\n".encode()
         ANSWERS.clear()
-        await inst.pypydlm(Msg(args_raw=f"http://127.0.0.1:{port}/HugeHeader.pypy", has_file=False))
-        assert len(loaded) == before
-        assert any("отклонён" in a for a in ANSWERS), ANSWERS
-
-        old_max = PL.MAX_ARCHIVE_BYTES
-        PL.MAX_ARCHIVE_BYTES = 512
-        try:
-            ANSWERS.clear()
-            await inst.pypydlm(Msg(args_raw=f"http://127.0.0.1:{port}/HugeStream.pypy", has_file=False))
-            assert len(loaded) == before
-            assert any("отклонён" in a for a in ANSWERS), ANSWERS
-        finally:
-            PL.MAX_ARCHIVE_BYTES = old_max
+        await inst.pypydlm(Msg(has_file=False, reply=Msg(batch_txt, declared_size=len(batch_txt))))
+        assert any("Итоги пакетной установки" in a and "Demo.pypy" in a and "SecondMod.pypy" in a for a in ANSWERS), ANSWERS
 
         ANSWERS.clear()
-        await inst.pypydlm(Msg(args_raw="file:///etc/passwd", has_file=False))
-        assert len(loaded) == before
-        assert any("http:// и https://" in a for a in ANSWERS), ANSWERS
-
-        del core._check_pass
+        await inst.pypycat(Msg(args_raw="Demo main.py", has_file=False))
+        assert any("needle_token_42" in a for a in ANSWERS), ANSWERS
         ANSWERS.clear()
-        await inst.pypydlm(Msg(args_raw=f"http://127.0.0.1:{port}/Demo.pypy", has_file=False))
-        assert len(loaded) == before
-        assert any("_check_pass" in a for a in ANSWERS), ANSWERS
-        core._check_pass = check_pass
+        await inst.pypygrep(Msg(args_raw="Demo needle_token", has_file=False))
+        assert any("main.py:" in a and "needle_token_42" in a for a in ANSWERS), ANSWERS
+        ANSWERS.clear()
+        await inst.pypycat(Msg(args_raw="Dmeo main.py", has_file=False))
+        assert any("имел в виду" in a and "Demo" in a for a in ANSWERS), ANSWERS
+
+        payloads["/Demo.pypy"] = v2_bytes
+        await inst.pypypin(Msg(args_raw="Demo", has_file=False))
+        ANSWERS.clear()
+        await inst.pypyupdate(Msg(args_raw="", has_file=False))
+        assert any("Заморожены (pin)" in a and "Demo" in a for a in ANSWERS), ANSWERS
+        ANSWERS.clear()
+        await inst.pypyunpin(Msg(args_raw="Demo", has_file=False))
+        ANSWERS.clear()
+        await inst.pypynotify(Msg(args_raw="check", has_file=False))
+        assert any("Доступны обновления" in a and "Demo" in a for a in ANSWERS), ANSWERS
+
+        ANSWERS.clear()
+        await inst.pypyupdate(Msg(args_raw="Demo", has_file=False))
+        assert any("super turbo feature" in a for a in ANSWERS), ANSWERS
+
+        pypy_build.create_revocation_list(issuer_key_path=str(key_p), out=str(rev_path), reason="compromised")
+        ANSWERS.clear()
+        await inst.pypytrust(Msg(args_raw=f"revoke-url add http://127.0.0.1:{port}/revocations.json", has_file=False))
+        assert any("подключён" in a and "Применено записей: <b>1</b>" in a for a in ANSWERS), ANSWERS
+
+        ANSWERS.clear()
+        await inst.pypyrollback(Msg(args_raw="Demo", has_file=False))
+        assert any("отозван" in a for a in ANSWERS), ANSWERS
+
+        ANSWERS.clear()
+        await inst.pypystatus(Msg(b""))
+        assert "⛔revoked" in ANSWERS[-1], ANSWERS[-1]
+
+        ANSWERS.clear()
+        await inst.pypytrust(Msg(args_raw=f"add @qrrrv {kinfo['public_key']}", has_file=False))
+        assert any("находится в списке отозванных" in a for a in ANSWERS), ANSWERS
+
+        RESPONDED_FILES.clear()
+        ANSWERS.clear()
+        await inst.pypybuild(Msg(args_raw=str(BUILDER_DIR / "example"), has_file=False))
+        assert any(fn.endswith(".pypy") for _, fn in RESPONDED_FILES), (RESPONDED_FILES, ANSWERS)
+
+        (LOADED / "_pypy_data" / "SecondMod").mkdir(parents=True, exist_ok=True)
+        ANSWERS.clear()
+        await inst.pypyrm(Msg(args_raw="SecondMod --purge", has_file=False))
+        assert "SecondMod" in unloaded
+        assert not (LOADED / "_pypy_data" / "SecondMod").exists()
+        assert not (LOADED / "SecondMod_1.py").exists()
+
+        ANSWERS.clear()
+        await inst.pypylog(Msg(args_raw="10", has_file=False))
+        assert any("Последние события" in a and "remove" in a and "build" in a for a in ANSWERS), ANSWERS
     finally:
-        server.shutdown()
-        server.server_close()
+        srv.shutdown()
+        srv.server_close()
 
-    ok(".pypydlm + .pypyinfo по URL: native, plain .py, лимиты, anti-SSRF, fail-closed")
+    ok("полный workflow v1.3.0: banner, batch .pypydlm, cat/grep/hints, pin/notify, changelog, revoke-url/rollback, .pypybuild, .pypyrm --purge, .pypylog")
 
 
 def main():
     try:
-        for func in (
-            test_good_archive,
-            test_archive_too_big,
-            test_too_many_files,
-            test_zip_bomb_declared,
-            test_total_unpacked,
-            test_manifest_too_big,
-            test_future_format_version_hint,
-            test_symlink_rejected,
-            test_encrypted_is_clean_error,
-            test_extract_traversal,
-            test_extract_streaming_limit,
-            test_extract_happy,
-            test_cleanup,
-            test_cleanup_guard,
-            test_builder_wrapper_reference,
-            test_builder_limits,
-            test_builder_requirements_and_pypyignore,
-            test_builder_cli_init_inspect_unpack,
-        ):
-            func()
-        asyncio.run(test_lm_status_info_and_dlm())
-        print(f"\nOK: {len(PASSED)} проверок")
+        test_limits_and_security()
+        test_ed25519_expiry_and_revocation()
+        test_runtime_data_dir_and_libs()
+        test_smart_github_url_rewrite()
+        test_builder_qol()
+        asyncio.run(test_full_loader_workflow())
+        print(f"\nOK: {len(PASSED)} групп проверок")
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
 

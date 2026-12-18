@@ -148,11 +148,12 @@ class FakeCore(loader.Module):
         )
         mods.register_commands(pypy_inst)
         print("registered commands:", sorted(mods.commands))
-        assert "lm" in mods.commands
-        assert "pypydlm" in mods.commands
-        assert "pypyinfo" in mods.commands
-        assert "pypyclean" in mods.commands
-        assert "pypystatus" in mods.commands
+        for cmd in (
+            "lm", "pypydlm", "pypyupdate", "pypyrollback", "pypytrust",
+            "pypyinfo", "pypycat", "pypygrep", "pypypin", "pypyunpin",
+            "pypyrm", "pypylog", "pypynotify", "pypybuild", "pypyclean", "pypystatus",
+        ):
+            assert cmd in mods.commands, (cmd, sorted(mods.commands))
         assert pypy_inst.__class__.__name__ == "PypyLoader"
 
         # 3. Прямая команда .lm должна перекрывать алиас ядра.
@@ -260,15 +261,16 @@ class FakeCore(loader.Module):
         assert any("PypyLoader активен" in a for a in answers), answers
         assert any("PypyDemo" in a for a in answers), answers
 
-        # 9. Команда .pypyinfo (инспекция в памяти без установки).
+        # 9. Команда .pypyinfo + постоянная папка _pypy_data.
         answers.clear()
         info_msg = FakeMessage(native_raw)
         info_msg.raw_text = ".pypyinfo"
         info_msg.text = ".pypyinfo"
         await pypy_inst.pypyinfo(info_msg)
-        print("pypyinfo answer:", answers)
         assert any("Инспекция .pypy" in a and "PypyDemo" in a for a in answers), answers
         assert any("pypydemo" in a and "pypyextra" in a for a in answers), answers
+        assert (loaded_dir / "_pypy_data" / "PypyDemo").is_dir()
+        assert hasattr(native_inst, "pypy_data_dir")
 
         print("OK")
     finally:

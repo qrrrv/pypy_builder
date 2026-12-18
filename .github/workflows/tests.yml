@@ -2,25 +2,16 @@ name: Tests
 
 on:
   push:
+    branches: [main]
   pull_request:
-  workflow_dispatch:
-
-permissions:
-  contents: read
 
 jobs:
-  limits:
-    name: Security and builder tests
+  offline-tests:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-      - name: Run standalone test suite
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-          HEROKU_NO_GIT: '1'
-        run: python tests/test_limits.py
+          python-version: "3.12"
+      - name: Run offline tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 tests/test_limits.py

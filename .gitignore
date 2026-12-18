@@ -11,10 +11,18 @@ __pycache__/
 venv/
 env/
 
-# Coverage and test artifacts
+# Coverage and build artifacts
 .coverage
 coverage.xml
 htmlcov/
+build/
+dist/*.tmp
+
+# Pypy signing keys and local secrets
+*.pypykey
+.env
+.env.*
+revocations.json.tmp
 
 # Editor / OS files
 .DS_Store

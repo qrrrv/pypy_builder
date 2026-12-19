@@ -1,19 +1,20 @@
 # meta developer: @JavaScript_XD
 # scope: heroku_min 2.2.0
 
-"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.3.0 / PypyBuilder v0.5.0).
+"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.4.0 / PypyBuilder v0.6.0).
 
-Модуль-расширение загрузчика. Перехватывает .lm и учит его ставить
-настоящие zip-архивы .pypy (с исходниками, ассетами и libs/) в дополнение к
-обычным .py-модулям и self-extracting .pypy-обёрткам.
+Модуль-расширение загрузчика. Перехватывает .lm и .dlm, обучая их ставить
+настоящие zip-архивы .pypy (с исходниками, ассетами и libs/) из файлов, прямых URL
+и обычных ссылок на GitHub-репозитории (https://github.com/user/repo).
 
-Возможности v1.3.0:
+Возможности v1.4.0:
   • постоянная папка данных loaded_modules/_pypy_data/<ClassName>/
     (доступна как `from . import DATA_DIR, ASSETS_DIR` и `self.pypy_data_dir`);
   • автоподключение папки libs/ внутри архива в sys.path;
   • криптографическая подпись Ed25519 (RFC 8032, без pip-зависимостей),
     срок жизни подписи (signed_at / expires_at) и отзыв ключей (revocations.json / revoke_url);
-  • умный разбор GitHub-ссылок (blob/ -> raw, releases/latest -> .pypy ассет);
+  • установка по ссылке на GitHub-репозиторий через .dlm и .pypydlm (.pydl):
+    pypy.json -> full.txt -> Releases -> Contents API (поддержка /tree/<ветка> и #ИмяМодуля);
   • пакетная установка списком URL через .pypydlm;
   • короткие алиасы (.pyi, .pyu, .pyrb, .pydl) и подсказки при опечатках;
   • .pypyinfo [файл|url] (с автоприкреплением локального banner/icon из assets/);
@@ -78,7 +79,13 @@ MAX_FILE_UNPACKED = 32 * 1024 * 1024  # один файл после распа�
 MAX_TOTAL_UNPACKED = 64 * 1024 * 1024  # весь архив после распаковки
 MAX_MANIFEST_BYTES = 256 * 1024  # _pypy_manifest.json
 MAX_REVOCATION_BYTES = 256 * 1024  # список отозванных ключей JSON
-MAX_API_BYTES = 512 * 1024  # ответ GitHub API releases
+MAX_API_BYTES = 512 * 1024  # ответ GitHub API releases/contents
+MAX_REPO_META_BYTES = 64 * 1024  # pypy.json / full.txt
+REPO_MANIFEST_NAME = "pypy.json"
+REPO_INDEX_NAME = "full.txt"
+GITHUB_RAW_BASE = "https://raw.githubusercontent.com"
+GITHUB_API_BASE = "https://api.github.com"
+IGNORED_REPO_PY = {"setup.py", "conftest.py", "pypy_build.py", "__init__.py"}
 MAX_TEXT_VIEW_BYTES = 256 * 1024  # .pypycat / .pypygrep / CHANGELOG
 MAX_BANNER_BYTES = 5 * 1024 * 1024  # локальный баннер в .pypyinfo
 MAX_BATCH_URLS = 20  # максимум URL за один вызов .pypydlm
@@ -127,7 +134,7 @@ _META_UPDATE_URL_RE = re.compile(
 )
 _URL_FIND_RE = re.compile(r"https?://[^\s<>\"']+")
 
-__version__ = (1, 3, 0)
+__version__ = (1, 4, 0)
 
 
 class ArchiveRejected(ValueError):
@@ -500,11 +507,34 @@ def _download_url_sync(
         return bytes(buf)
 
 
-def _rewrite_github_url_static(url: str) -> tuple[str | None, str | None]:
-    """Преобразует github.com blob/raw ссылки без сети.
+def _url_exists_sync(url: str, timeout: float = 10.0) -> bool:
+    """Быстрая проверка доступности URL через HEAD (с откатом на Range GET)."""
+    safe_url = _validate_http_url(url)
+    opener = urllib.request.build_opener(_SafeRedirectHandler)
+    version_str = ".".join(str(x) for x in __version__)
+    headers = {"User-Agent": f"PypyLoader/{version_str}"}
+    for method, extra_headers in (
+        ("HEAD", {}),
+        ("GET", {"Range": "bytes=0-0"}),
+    ):
+        req = urllib.request.Request(
+            safe_url, headers={**headers, **extra_headers}, method=method
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                code = getattr(resp, "status", 200)
+                return 200 <= code < 300
+        except urllib.error.HTTPError as exc:
+            if exc.code == 405 and method == "HEAD":
+                continue
+            return False
+        except (OSError, urllib.error.URLError):
+            return False
+    return False
 
-    Возвращает (direct_url_or_None, github_api_release_url_or_None).
-    """
+
+def _rewrite_github_url_static(url: str) -> tuple[str | None, str | None]:
+    """Преобразует github.com blob/raw/release ссылки без сети (совместимость v1.3)."""
     safe = _validate_http_url(url)
     parsed = urllib.parse.urlsplit(safe)
     host = parsed.netloc.lower()
@@ -515,7 +545,7 @@ def _rewrite_github_url_static(url: str) -> tuple[str | None, str | None]:
     if len(segs) >= 4 and segs[2] in {"blob", "raw"}:
         owner, repo, _kind = segs[0], segs[1], segs[2]
         rest = "/".join(segs[3:])
-        return f"https://raw.githubusercontent.com/{owner}/{repo}/{rest}", None
+        return f"{GITHUB_RAW_BASE}/{owner}/{repo}/{rest}", None
 
     if (
         len(segs) == 2
@@ -525,17 +555,95 @@ def _rewrite_github_url_static(url: str) -> tuple[str | None, str | None]:
         owner, repo = segs[0], segs[1]
         if repo.endswith(".git"):
             repo = repo[:-4]
-        return None, f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+        return None, f"{GITHUB_API_BASE}/repos/{owner}/{repo}/releases/latest"
 
     if len(segs) >= 5 and segs[2] == "releases" and segs[3] == "tag":
         owner, repo, tag = segs[0], segs[1], segs[4]
-        return None, f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}"
+        return None, f"{GITHUB_API_BASE}/repos/{owner}/{repo}/releases/tags/{tag}"
 
     return safe, None
 
 
-def _pick_release_pypy_asset(assets: list, preferred_name: str = "") -> str | None:
-    """Выбирает лучший .pypy ассет из GitHub Release (приоритет native над wrapper)."""
+def _parse_github_repo_target(url: str) -> dict:
+    """Классифицирует URL: direct | release | repo (включая /tree/<branch>[/<subpath>])."""
+    safe = _validate_http_url(url)
+    parsed = urllib.parse.urlsplit(safe)
+    preferred = (parsed.fragment or "").strip()
+    clean_url = urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, parsed.query, "")
+    )
+    host = parsed.netloc.lower()
+    if host not in {"github.com", "www.github.com"}:
+        return {"kind": "direct", "url": clean_url, "preferred": preferred}
+
+    segs = [s for s in parsed.path.split("/") if s]
+    if len(segs) >= 4 and segs[2] in {"blob", "raw"}:
+        owner, repo = segs[0], segs[1]
+        rest = "/".join(segs[3:])
+        return {
+            "kind": "direct",
+            "url": f"{GITHUB_RAW_BASE}/{owner}/{repo}/{rest}",
+            "preferred": preferred,
+        }
+
+    if len(segs) >= 3 and segs[2] == "releases":
+        owner, repo = segs[0], segs[1]
+        if repo.endswith(".git"):
+            repo = repo[:-4]
+        if len(segs) >= 5 and segs[3] == "tag":
+            api_url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/releases/tags/{segs[4]}"
+        else:
+            api_url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/releases/latest"
+        return {
+            "kind": "release",
+            "owner": owner,
+            "repo": repo,
+            "api_url": api_url,
+            "preferred": preferred,
+        }
+
+    if len(segs) == 2:
+        owner, repo = segs[0], segs[1]
+        if repo.endswith(".git"):
+            repo = repo[:-4]
+        return {
+            "kind": "repo",
+            "owner": owner,
+            "repo": repo,
+            "branch": None,
+            "subpath": "",
+            "preferred": preferred,
+        }
+
+    if len(segs) >= 4 and segs[2] == "tree":
+        owner, repo, branch = segs[0], segs[1], segs[3]
+        if repo.endswith(".git"):
+            repo = repo[:-4]
+        subpath = "/".join(segs[4:]).strip("/")
+        return {
+            "kind": "repo",
+            "owner": owner,
+            "repo": repo,
+            "branch": branch,
+            "subpath": subpath,
+            "preferred": preferred,
+        }
+
+    return {"kind": "direct", "url": clean_url, "preferred": preferred}
+
+
+def _is_dynamic_repo_url(url: str) -> bool:
+    try:
+        kind = _parse_github_repo_target(url).get("kind")
+        return kind in {"repo", "release"}
+    except ValueError:
+        return False
+
+
+def _pick_release_pypy_asset(
+    assets: list, preferred_name: str = "", allow_py: bool = False
+) -> str | None:
+    """Выбирает лучший .pypy (или .py при allow_py=True) ассет из GitHub Release."""
     candidates: list[tuple[int, str, str]] = []
     pref = preferred_name.strip().lower()
     for item in assets:
@@ -544,13 +652,16 @@ def _pick_release_pypy_asset(assets: list, preferred_name: str = "") -> str | No
         name = str(item.get("name") or "")
         dl_url = str(item.get("browser_download_url") or "")
         lname = name.lower()
-        if not dl_url or not lname.endswith(".pypy"):
+        if not dl_url:
             continue
-        score = 0
-        if not lname.endswith(".wrapper.pypy"):
-            score += 10
+        if lname.endswith(".pypy"):
+            score = 30 if not lname.endswith(".wrapper.pypy") else 20
+        elif allow_py and lname.endswith(".py") and lname not in IGNORED_REPO_PY:
+            score = 10
+        else:
+            continue
         if pref and pref in lname:
-            score += 20
+            score += 25
         candidates.append((score, name, dl_url))
     if not candidates:
         return None
@@ -558,17 +669,155 @@ def _pick_release_pypy_asset(assets: list, preferred_name: str = "") -> str | No
     return candidates[0][2]
 
 
-def _resolve_smart_url_sync(url: str) -> str:
-    """Раскрывает ссылки GitHub (blob -> raw, repo/release -> .pypy ассет релиза)."""
-    parsed = urllib.parse.urlsplit(_validate_http_url(url))
-    preferred = parsed.fragment or ""
-    clean_url = urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, parsed.path, parsed.query, "")
-    )
-    direct, api_url = _rewrite_github_url_static(clean_url)
-    if direct is not None:
-        return direct
-    assert api_url is not None
+def _safe_repo_rel_url(
+    raw_base: str, owner: str, repo: str, branch: str, prefix: str, target_path: str
+) -> str | None:
+    cleaned = target_path.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith(("http://", "https://")):
+        try:
+            return _validate_http_url(cleaned)
+        except ValueError:
+            return None
+    rel = cleaned.lstrip("./").replace("\\", "/")
+    parts = pathlib.PurePosixPath(rel).parts
+    if not parts or ".." in parts or rel.startswith("/"):
+        return None
+    return f"{raw_base}/{owner}/{repo}/{branch}/{prefix}{rel}"
+
+
+def _parse_repo_manifest_json(
+    raw: bytes,
+    *,
+    owner: str,
+    repo: str,
+    branch: str,
+    prefix: str,
+    preferred_name: str = "",
+) -> str | None:
+    """Разбирает pypy.json из репозитория и возвращает прямой URL модуля."""
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+
+    def _pick_from_entry(entry: dict) -> str | None:
+        for key in ("native", "pypy", "wrapper", "py", "file", "url"):
+            val = entry.get(key)
+            if isinstance(val, str) and val.strip():
+                resolved = _safe_repo_rel_url(
+                    GITHUB_RAW_BASE, owner, repo, branch, prefix, val
+                )
+                if resolved:
+                    return resolved
+        return None
+
+    modules = doc.get("modules")
+    if isinstance(modules, dict) and modules:
+        pref = preferred_name.strip().lower()
+        chosen_entry = None
+        if pref:
+            for mname, mval in modules.items():
+                if isinstance(mval, dict) and mname.lower() == pref:
+                    chosen_entry = mval
+                    break
+            if chosen_entry is None:
+                for mname, mval in modules.items():
+                    if isinstance(mval, dict) and pref in mname.lower():
+                        chosen_entry = mval
+                        break
+        if chosen_entry is None:
+            default_name = doc.get("default")
+            if isinstance(default_name, str) and isinstance(modules.get(default_name), dict):
+                chosen_entry = modules[default_name]
+        if chosen_entry is None:
+            for mval in modules.values():
+                if isinstance(mval, dict):
+                    chosen_entry = mval
+                    break
+        if isinstance(chosen_entry, dict):
+            res = _pick_from_entry(chosen_entry)
+            if res:
+                return res
+
+    return _pick_from_entry(doc)
+
+
+def _parse_full_txt_names(raw: bytes) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for line in raw.decode("utf-8-sig", errors="ignore").splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if not cleaned:
+            continue
+        for suffix in (".wrapper.pypy", ".pypy", ".py"):
+            if cleaned.lower().endswith(suffix):
+                cleaned = cleaned[: -len(suffix)]
+                break
+        cleaned = cleaned.strip().lstrip("./")
+        if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+            continue
+        low = cleaned.lower()
+        if low not in seen:
+            seen.add(low)
+            names.append(cleaned)
+    return names
+
+
+def _pick_contents_candidate(
+    items: list, repo: str, preferred_name: str = ""
+) -> str | None:
+    """Выбирает лучший .pypy / .py файл из ответа GitHub Contents API."""
+    candidates: list[tuple[int, str, str]] = []
+    pref = preferred_name.strip().lower()
+    repo_low = repo.strip().lower()
+
+    for item in items:
+        if not isinstance(item, dict) or item.get("type") != "file":
+            continue
+        name = str(item.get("name") or "")
+        dl_url = str(item.get("download_url") or "")
+        if not name or not dl_url:
+            continue
+        lname = name.lower()
+        if lname.endswith(".pypy"):
+            score = 30 if not lname.endswith(".wrapper.pypy") else 18
+            stem = (
+                lname[: -len(".wrapper.pypy")]
+                if lname.endswith(".wrapper.pypy")
+                else lname[:-5]
+            )
+        elif lname.endswith(".py"):
+            if lname in IGNORED_REPO_PY or lname.startswith("test_"):
+                continue
+            score = 10
+            stem = lname[:-3]
+        else:
+            continue
+
+        if pref:
+            if stem == pref or lname == pref:
+                score += 40
+            elif pref in stem:
+                score += 20
+        if stem == repo_low:
+            score += 15
+        elif repo_low and (repo_low in stem or stem in repo_low):
+            score += 6
+        candidates.append((score, name, dl_url))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (-x[0], x[1].lower()))
+    return candidates[0][2]
+
+
+def _resolve_release_api_sync(
+    api_url: str, preferred_name: str = "", allow_py: bool = True
+) -> str | None:
     raw_api = _download_url_sync(
         api_url,
         timeout=DOWNLOAD_TIMEOUT,
@@ -581,11 +830,171 @@ def _resolve_smart_url_sync(url: str) -> str:
         raise ValueError(f"не удалось разобрать ответ GitHub API: {exc}") from exc
     assets = data.get("assets") if isinstance(data, dict) else None
     if not isinstance(assets, list):
-        raise ValueError("в GitHub релизе не найдены прикреплённые файлы")
-    chosen = _pick_release_pypy_asset(assets, preferred_name=preferred)
-    if not chosen:
-        raise ValueError("в GitHub релизе нет .pypy-файла")
-    return _validate_http_url(chosen)
+        return None
+    chosen = _pick_release_pypy_asset(
+        assets, preferred_name=preferred_name, allow_py=allow_py
+    )
+    return _validate_http_url(chosen) if chosen else None
+
+
+def _resolve_github_repo_sync(
+    owner: str,
+    repo: str,
+    *,
+    branch: str | None = None,
+    subpath: str = "",
+    preferred_name: str = "",
+) -> str:
+    """Находит модуль в GitHub-репозитории: pypy.json -> full.txt -> Releases -> Contents -> raw."""
+    branches = [branch] if branch else ["main", "master"]
+    prefix = f"{subpath.strip('/')}/" if subpath.strip("/") else ""
+
+    # 1. pypy.json (быстро, без лимитов GitHub API)
+    for br in branches:
+        manifest_url = f"{GITHUB_RAW_BASE}/{owner}/{repo}/{br}/{prefix}{REPO_MANIFEST_NAME}"
+        try:
+            raw_manifest = _download_url_sync(
+                manifest_url, timeout=10.0, max_bytes=MAX_REPO_META_BYTES
+            )
+            chosen = _parse_repo_manifest_json(
+                raw_manifest,
+                owner=owner,
+                repo=repo,
+                branch=br,
+                prefix=prefix,
+                preferred_name=preferred_name,
+            )
+            if chosen:
+                return _validate_http_url(chosen)
+        except Exception:
+            pass
+
+    # 2. full.txt (стандартный индекс репо Heroku/Hikka, тоже без GitHub API)
+    for br in branches:
+        index_url = f"{GITHUB_RAW_BASE}/{owner}/{repo}/{br}/{prefix}{REPO_INDEX_NAME}"
+        try:
+            raw_idx = _download_url_sync(
+                index_url, timeout=10.0, max_bytes=MAX_REPO_META_BYTES
+            )
+        except Exception:
+            continue
+        names = _parse_full_txt_names(raw_idx)
+        if not names:
+            continue
+        ordered = list(names)
+        if preferred_name:
+            pref = preferred_name.strip().lower()
+            ordered.sort(
+                key=lambda n: (0 if n.lower() == pref else (1 if pref in n.lower() else 2))
+            )
+        for mod_name in ordered[:5]:
+            for rel_cand in (
+                f"{prefix}{mod_name}.pypy",
+                f"{prefix}dist/{mod_name}.pypy",
+                f"{prefix}{mod_name}.py",
+                f"{prefix}{mod_name}.wrapper.pypy",
+            ):
+                cand_url = f"{GITHUB_RAW_BASE}/{owner}/{repo}/{br}/{rel_cand}"
+                if _url_exists_sync(cand_url, timeout=8.0):
+                    return cand_url
+
+    # 3. GitHub Releases API (если не указаны конкретная ветка/подпапка)
+    if branch is None and not prefix:
+        rel_api = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/releases/latest"
+        try:
+            chosen = _resolve_release_api_sync(
+                rel_api, preferred_name=preferred_name, allow_py=True
+            )
+            if chosen:
+                return chosen
+        except Exception:
+            pass
+
+    # 4. GitHub Contents API (корень/подпапка + папка dist/)
+    query = f"?ref={urllib.parse.quote(branch)}" if branch else ""
+    base_contents = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{subpath.strip('/')}{query}"
+    try:
+        raw_contents = _download_url_sync(
+            base_contents,
+            timeout=DOWNLOAD_TIMEOUT,
+            max_bytes=MAX_API_BYTES,
+            accept="application/vnd.github+json",
+        )
+        root_items = json.loads(raw_contents.decode("utf-8"))
+        if isinstance(root_items, list):
+            all_items = list(root_items)
+            has_dist = any(
+                isinstance(i, dict)
+                and i.get("type") == "dir"
+                and str(i.get("name") or "").lower() == "dist"
+                for i in root_items
+            )
+            if has_dist:
+                dist_sub = f"{prefix}dist"
+                dist_url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{dist_sub}{query}"
+                try:
+                    raw_dist = _download_url_sync(
+                        dist_url,
+                        timeout=12.0,
+                        max_bytes=MAX_API_BYTES,
+                        accept="application/vnd.github+json",
+                    )
+                    dist_items = json.loads(raw_dist.decode("utf-8"))
+                    if isinstance(dist_items, list):
+                        all_items.extend(dist_items)
+                except Exception:
+                    pass
+            chosen = _pick_contents_candidate(
+                all_items, repo=repo, preferred_name=preferred_name
+            )
+            if chosen:
+                return _validate_http_url(chosen)
+    except Exception:
+        pass
+
+    # 5. Запасной прямой перебор по имени репо/#модуля (если GitHub API вернул 403 rate-limit)
+    probe_name = preferred_name.strip() or repo
+    for br in branches:
+        for rel_cand in (
+            f"{prefix}{probe_name}.pypy",
+            f"{prefix}dist/{probe_name}.pypy",
+            f"{prefix}{probe_name}.py",
+            f"{prefix}{probe_name}.wrapper.pypy",
+        ):
+            cand_url = f"{GITHUB_RAW_BASE}/{owner}/{repo}/{br}/{rel_cand}"
+            if _url_exists_sync(cand_url, timeout=8.0):
+                return cand_url
+
+    raise ValueError(
+        f"в репозитории {owner}/{repo} не найден модуль .pypy или .py "
+        "(проверены pypy.json, full.txt, Releases и файлы репозитория)"
+    )
+
+
+def _resolve_smart_url_sync(url: str) -> str:
+    """Раскрывает ссылки GitHub (blob -> raw, repo/tree -> pypy.json/full.txt/Contents, release -> ассет)."""
+    target = _parse_github_repo_target(url)
+    kind = target["kind"]
+    if kind == "direct":
+        return target["url"]
+    if kind == "release":
+        chosen = _resolve_release_api_sync(
+            target["api_url"],
+            preferred_name=target.get("preferred", ""),
+            allow_py=True,
+        )
+        if not chosen:
+            raise ValueError("в GitHub релизе нет .pypy или .py файла")
+        return chosen
+    if kind == "repo":
+        return _resolve_github_repo_sync(
+            target["owner"],
+            target["repo"],
+            branch=target.get("branch"),
+            subpath=target.get("subpath", ""),
+            preferred_name=target.get("preferred", ""),
+        )
+    return _validate_http_url(url)
 
 
 def _extract_urls_from_text(text: str) -> list[str]:
@@ -1840,7 +2249,7 @@ def _find_builder_script() -> pathlib.Path | None:
 
 @loader.tds
 class PypyLoader(loader.Module):
-    """Установщик нативных .pypy-архивов (v1.3.0: DATA_DIR, libs/, Ed25519, expiry, revoke, QoL)"""
+    """Установщик нативных .pypy-архивов (v1.4.0: .dlm/.pypydlm по ссылке на GitHub-репо, DATA_DIR, libs/, Ed25519)"""
 
     strings = {
         "name": "PypyLoader",
@@ -1859,7 +2268,7 @@ class PypyLoader(loader.Module):
         "no_loader": "❌ <b>Не нашёл LoaderMod</b>",
         "provide_url": (
             "❌ <b>Укажи ссылку (или список ссылок / ответь на .txt):</b>\n"
-            "<code>.pypydlm https://github.com/user/repo/blob/main/Mod.pypy</code>\n"
+            "<code>.dlm https://github.com/user/repo</code> или <code>.pypydlm https://github.com/user/repo</code>\n"
             "<i>Алиас:</i> <code>.pydl</code>"
         ),
         "provide_info": (
@@ -1978,11 +2387,37 @@ class PypyLoader(loader.Module):
         await self._install_bytes(raw, message, loader_mod)
 
     @loader.command(
+        ru_doc="<url | имя> | Скачать и установить .py/.pypy (по прямой ссылке, ссылке на GitHub-репо или из .addrepo)"
+    )
+    async def dlm(self, message: Message):
+        """<url | name> | Download .py/.pypy from direct URL, GitHub repo link, or .addrepo name"""
+        raw_args = utils.get_args_raw(message).strip()
+        urls = _extract_urls_from_text(raw_args) if raw_args else []
+
+        # Если передано короткое имя модуля из .addrepo или пусто — отдаём штатному LoaderMod.dlmod
+        if not urls:
+            loader_mod = self.lookup("LoaderMod")
+            if loader_mod is not None:
+                core_dlm = getattr(loader_mod, "dlmod", None) or getattr(
+                    loader_mod, "dlmcmd", None
+                )
+                if callable(core_dlm):
+                    await core_dlm(message)
+                    return
+            await utils.answer(message, self.strings["provide_url"])
+            return
+
+        loader_mod = await self._require_loader_and_pass(message)
+        if not loader_mod:
+            return
+        await self._install_from_urls(message, loader_mod, urls)
+
+    @loader.command(
         alias="pydl",
-        ru_doc="<url...> | Скачать .pypy/.py по ссылке (GitHub blob/releases или пачкой из .txt)",
+        ru_doc="<url...> | Скачать .pypy/.py по ссылке (GitHub репо/blob/releases или пачкой из .txt)",
     )
     async def pypydlm(self, message: Message):
-        """<url...> | Download and install .pypy/.py from URL(s), GitHub blob/release or .txt list"""
+        """<url...> | Download and install .pypy/.py from URL(s), GitHub repo/blob/release or .txt list"""
         loader_mod = await self._require_loader_and_pass(message)
         if not loader_mod:
             return
@@ -2025,6 +2460,11 @@ class PypyLoader(loader.Module):
                 await utils.answer(message, self.strings["provide_url"])
             return
 
+        await self._install_from_urls(message, loader_mod, urls)
+
+    async def _install_from_urls(
+        self, message: Message, loader_mod, urls: list[str]
+    ) -> None:
         if len(urls) > MAX_BATCH_URLS:
             await utils.answer(
                 message,
@@ -2061,7 +2501,8 @@ class PypyLoader(loader.Module):
             if not raw:
                 await utils.answer(message, self.strings["empty_file"])
                 return
-            await self._install_bytes(raw, message, loader_mod, source_url=resolved)
+            saved_source = url if _is_dynamic_repo_url(url) else resolved
+            await self._install_bytes(raw, message, loader_mod, source_url=saved_source)
             return
 
         await utils.answer(
@@ -2076,8 +2517,9 @@ class PypyLoader(loader.Module):
                 if not raw:
                     failed.append(f"{url}: пустой файл")
                     continue
+                saved_source = url if _is_dynamic_repo_url(url) else resolved
                 ok = await self._install_bytes(
-                    raw, message, loader_mod, source_url=resolved
+                    raw, message, loader_mod, source_url=saved_source
                 )
                 if ok:
                     installed.append(resolved.rsplit("/", 1)[-1] or resolved)

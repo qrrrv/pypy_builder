@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="assets/banner.png" alt="pypy_builder v0.5.0" width="100%">
+  <img src="assets/banner.png" alt="pypy_builder v0.6.0" width="100%">
 </p>
 
 <p align="center">
   <a href="https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml"><img src="https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
-  <img src="https://img.shields.io/badge/version-0.5.0-blue" alt="version 0.5.0">
-  <img src="https://img.shields.io/badge/PypyLoader-1.3.0-purple" alt="PypyLoader 1.3.0">
+  <img src="https://img.shields.io/badge/version-0.6.0-blue" alt="version 0.6.0">
+  <img src="https://img.shields.io/badge/PypyLoader-1.4.0-purple" alt="PypyLoader 1.4.0">
   <img src="https://img.shields.io/badge/Heroku-2.2.0%2B-orange" alt="Heroku 2.2.0+">
   <img src="https://img.shields.io/badge/Ed25519-RFC%208032-emerald" alt="Ed25519">
   <img src="https://img.shields.io/badge/License-MIT-green" alt="License MIT">
@@ -18,7 +18,7 @@
 .pypydlm https://github.com/qrrrv/pypy_builder/blob/main/dist/PypyDemo.pypy
 ```
 
-Сначала выполните `.dlm` для установки **PypyLoader**; после его активации `.pypydlm` (алиас `.pydl`) сам поймёт даже обычную ссылку `github.com/.../blob/...` или страницу релиза `.../releases/latest`.
+Сначала выполните `.dlm` для установки **PypyLoader**; после его активации команды `.dlm` и `.pypydlm` (алиас `.pydl`) понимают обычные ссылки на GitHub-репозитории (`https://github.com/user/repo`, `/tree/<ветка>`, `#ИмяМодуля`), ссылки `blob/` и страницы релизов `releases/latest`.
 
 `pypy_builder` собирает папку модуля (**main.py + helpers + assets/ + libs/ + CHANGELOG.md**) в один **нативный `.pypy`** (zip-архив) с постоянной папкой данных, вендорингом библиотек, обновлениями/откатом, криптографической подписью **Ed25519** (срок жизни + списки отзыва) и набором QoL-команд для работы с телефона и Termux. Старый self-extracting формат `--format wrapper` для стокового `.lm` также сохранён.
 
@@ -27,14 +27,15 @@
 </p>
 
 > [!WARNING]
-> **Безопасность.** PypyLoader перехватывает `.lm`, то есть видит каждый модуль, который вы ставите. Перед установкой прочитайте `PypyLoader.py` и устанавливайте только доверенный код.
+> **Безопасность.** PypyLoader перехватывает `.lm` и `.dlm`, то есть видит каждый модуль, который вы ставите. Перед установкой прочитайте `PypyLoader.py` и устанавливайте только доверенный код.
 
-## Команды в Telegram (PypyLoader v1.3.0)
+## Команды в Telegram (PypyLoader v1.4.0)
 
 | Команда | Алиас | Что делает |
 |---|---|---|
 | `.lm` | — | Установить `.py`, `wrapper` или нативный `.pypy` из файла/реплая (с anti-OOM до скачивания) |
-| `.pypydlm <url...>` | `.pydl` | Установить `.pypy`/`.py` по ссылке (`github.com/blob`, `releases/latest` или списком из `.txt`) |
+| `.dlm <url\|имя>` | — | Установить `.py`/`.pypy` по прямой ссылке или ссылке на GitHub-репозиторий (короткие имена `.addrepo` передаёт штатному `LoaderMod.dlmod`) |
+| `.pypydlm <url...>` | `.pydl` | Установить `.pypy`/`.py` по ссылке на GitHub-репо (`pypy.json`/`full.txt`/Releases/Contents), `blob/`, или списком из `.txt` |
 | `.pypyinfo [файл\|url]` | `.pyi` | Инспекция `.pypy` в памяти до установки (подпись, срок, отзыв, файлы, AST-чек + локальный баннер) |
 | `.pypycat <цель> <файл>` | — | Открыть текстовый файл внутри `.pypy` (по имени модуля, URL или реплаю) |
 | `.pypygrep <цель> <текст>` | — | Поиск строки по всем текстовым файлам внутри `.pypy` |
@@ -100,9 +101,10 @@ my_module/
   python3 pypy_build.py config set owner @author
   python3 pypy_build.py config show
   ```
-* **Команды `pypy_build.py` (v0.5.0):**
+* **Команды `pypy_build.py` (v0.6.0):**
   ```bash
   python3 pypy_build.py <source> [-o OUT] [--format native|wrapper] [--sign-key KEY] [--expires-in 90d | --expires-at YYYY-MM-DD] [--revoke-url URL] [--update-url URL] [--optimize-assets] [--version-from-git]
+  python3 pypy_build.py repo <source> [-o DIR] [--repo-url https://github.com/user/repo] [--zip repo.zip] [--sign-key KEY]
   python3 pypy_build.py init [Name] [-d DIR] [--developer @author] [--libs] [-i]
   python3 pypy_build.py config [show|set <k> <v>|unset <k>|path]
   python3 pypy_build.py keygen [-o pypy_dev.pypykey] [--owner @author]
@@ -137,8 +139,8 @@ PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 /data/data/com.termux/files/usr/bin/py
 
 ## Файлы
 
-* `pypy_build.py` (v0.5.0) — CLI SDK;
-* `PypyLoader.py` (v1.3.0) и `PypyLoader.wrapper.pypy` — модуль-установщик для Heroku;
+* `pypy_build.py` (v0.6.0) — CLI SDK;
+* `PypyLoader.py` (v1.4.0) и `PypyLoader.wrapper.pypy` — модуль-установщик для Heroku;
 * `assets/` — баннер, логотип, схема архитектуры и схема проверки безопасности;
 * `example/` и `dist/` — демо-модуль с `banner.png`, `icon.png`, `demo.png` и `CHANGELOG.md`;
 * `tests/` — офлайн и интеграционные проверки;

@@ -10,6 +10,7 @@
 Подкоманды CLI:
   pypy_build.py <source> [флаги]         # сборка (совместимость со старым вызовом)
   pypy_build.py build <source> ...       # сборка (--sign-key, --expires-in, --revoke-url, --optimize-assets, --version-from-git)
+  pypy_build.py repo <source> ...        # собрать готовый GitHub-репо (<Mod>.pypy + <Mod>.py + pypy.json + full.txt + --zip)
   pypy_build.py init [Name] ...          # создать скелет модуля (без имени — интерактивный режим)
   pypy_build.py config [show|set|unset]  # глобальный конфиг ~/.config/pypy_builder/config.json
   pypy_build.py keygen [-o keyfile]      # сгенерировать Ed25519 ключ разработчика
@@ -45,11 +46,15 @@ import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.5.0"
+TOOL_VERSION = "0.6.0"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
 NATIVE_MANIFEST_NAME = "_pypy_manifest.json"
+REPO_MANIFEST_FORMAT = "heroku-pypy-repo"
+REPO_MANIFEST_VERSION = 1
+REPO_MANIFEST_NAME = "pypy.json"
+REPO_INDEX_NAME = "full.txt"
 PYPYIGNORE_NAME = ".pypyignore"
 REQUIREMENTS_NAME = "requirements.txt"
 SIG_DOMAIN = "heroku-pypy-sig-v1"
@@ -104,6 +109,7 @@ META_REVOKE_URL_RE = re.compile(
 
 SUBCOMMANDS = {
     "build",
+    "repo",
     "init",
     "config",
     "inspect",
@@ -2306,6 +2312,296 @@ class {class_name}(ExtraMixin, loader.Module):
     return target
 
 
+
+def _normalize_repo_url(repo_url: str | None) -> str | None:
+    if not repo_url:
+        return None
+    cleaned = repo_url.strip()
+    if not cleaned:
+        return None
+    # Поддержка короткого формата owner/repo -> https://github.com/owner/repo
+    if "://" not in cleaned and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cleaned):
+        cleaned = f"https://github.com/{cleaned}"
+    cleaned = _validate_http_url(cleaned).rstrip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    return cleaned
+
+
+def _copy_clean_sources(root: Path, dest_dir: Path, skip_resolved: set[Path]) -> list[str]:
+    copied: list[str] = []
+    ignore_patterns = _load_pypyignore(root)
+    dest_resolved = dest_dir.resolve()
+    root_resolved = root.resolve()
+    if dest_resolved == root_resolved or dest_resolved.is_relative_to(root_resolved):
+        return copied
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in IGNORE_DIRS or d.startswith("."):
+                continue
+            rel_dir = (base / d).relative_to(root).as_posix()
+            if ignore_patterns and _is_ignored(rel_dir, True, ignore_patterns):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for filename in sorted(filenames):
+            if filename.startswith(".") and filename != PYPYIGNORE_NAME:
+                continue
+            if Path(filename).suffix.lower() in IGNORE_SUFFIXES:
+                continue
+            src_file = base / filename
+            if src_file.is_symlink() or src_file.resolve() in skip_resolved:
+                continue
+            rel_posix = src_file.relative_to(root).as_posix()
+            if ignore_patterns and _is_ignored(rel_posix, False, ignore_patterns):
+                continue
+            data = src_file.read_bytes()
+            if (
+                len(data) < 4096
+                and b'"pypy-ed25519-private"' in data
+                and b'"private_seed"' in data
+            ):
+                raise BuildError(
+                    f"Обнаружен приватный ключ разработчика в {rel_posix!r}!"
+                )
+            out_file = dest_dir / rel_posix
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_bytes(data)
+            copied.append(rel_posix)
+    return copied
+
+
+def _render_repo_readme(
+    class_name: str,
+    version: object | None,
+    developer: str,
+    repo_url: str | None,
+) -> str:
+    ver_s = (
+        ".".join(str(x) for x in version)
+        if isinstance(version, (tuple, list))
+        else (str(version) if version else "1.0.0")
+    )
+    url = repo_url or f"https://github.com/<owner>/{class_name}"
+    raw_url = url
+    parsed = urllib.parse.urlsplit(url)
+    segs = [s for s in parsed.path.split("/") if s]
+    if parsed.netloc.lower() in {"github.com", "www.github.com"} and len(segs) >= 2:
+        raw_url = f"https://raw.githubusercontent.com/{segs[0]}/{segs[1]}/main/{class_name}.py"
+    else:
+        raw_url = f"{url}/{class_name}.py"
+
+    return (
+        f"# {class_name} v{ver_s}\n\n"
+        f"Модуль для юзербота **Heroku**, собранный с помощью **PypyBuilder {TOOL_VERSION}**.\n\n"
+        f"- **Разработчик:** `{developer}`\n"
+        f"- **Версия:** `{ver_s}`\n\n"
+        f"## Установка\n\n"
+        f"### С установленным PypyLoader (прямо по ссылке на репозиторий)\n\n"
+        f"```text\n"
+        f".dlm {url}\n"
+        f"```\n"
+        f"*(или `.pypydlm {url}`)*\n\n"
+        f"### На стоковом Heroku (без PypyLoader)\n\n"
+        f"```text\n"
+        f".dlm {raw_url}\n"
+        f"```\n\n"
+        f"Или через `.addrepo`:\n"
+        f"```text\n"
+        f".addrepo {url}\n"
+        f".dlm {class_name}\n"
+        f"```\n"
+    )
+
+
+def build_repo(
+    source: str,
+    *,
+    out_dir: str | None = None,
+    entry: str | None = None,
+    class_name: str | None = None,
+    sign_key: str | None = None,
+    update_url: str | None = None,
+    repo_url: str | None = None,
+    expires_in: str | None = None,
+    expires_at: str | None = None,
+    revoke_url: str | None = None,
+    optimize_assets: bool = False,
+    version_from_git: bool = False,
+    include_sources: bool = True,
+    write_readme: bool = True,
+    zip_out: str | None = None,
+) -> dict:
+    """Собирает готовую папку GitHub-репозитория (<Mod>.pypy + <Mod>.py + pypy.json + full.txt)."""
+    norm_repo_url = _normalize_repo_url(repo_url)
+    effective_update_url = _validate_http_url(update_url) if update_url else norm_repo_url
+
+    source_path = Path(source).expanduser().resolve()
+    if not source_path.exists():
+        raise BuildError(f"Нет такого пути: {source_path}")
+
+    # Предварительно определяем имя класса, чтобы знать папку назначения по умолчанию
+    if source_path.is_file():
+        entry_p = source_path
+    else:
+        entry_p = _pick_entry(source_path, entry)
+    tree = ast.parse(_read_text(entry_p), filename=str(entry_p))
+    classes = _module_class_names(tree)
+    if class_name:
+        if class_name not in classes:
+            raise BuildError(f"Класс {class_name!r} не найден.")
+        mod_class = class_name
+    elif len(classes) == 1:
+        mod_class = classes[0]
+    else:
+        raise BuildError(
+            "Не удалось однозначно определить класс модуля — укажи --class-name."
+        )
+
+    target_dir = (
+        Path(out_dir).expanduser().resolve()
+        if out_dir
+        else Path.cwd().resolve() / f"{mod_class}_repo"
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    native_out = target_dir / f"{mod_class}.pypy"
+    wrapper_out = target_dir / f"{mod_class}.py"
+
+    native_info = build(
+        str(source_path),
+        entry=entry,
+        out=str(native_out),
+        class_name=mod_class,
+        fmt="native",
+        sign_key=sign_key,
+        update_url=effective_update_url,
+        expires_in=expires_in,
+        expires_at=expires_at,
+        revoke_url=revoke_url,
+        optimize_assets=optimize_assets,
+        version_from_git=version_from_git,
+    )
+    wrapper_info = build(
+        str(source_path),
+        entry=entry,
+        out=str(wrapper_out),
+        class_name=mod_class,
+        fmt="wrapper",
+        optimize_assets=optimize_assets,
+        version_from_git=version_from_git,
+    )
+
+    # Обновляем или создаём pypy.json (поддерживает несколько модулей в одном репо)
+    manifest_path = target_dir / REPO_MANIFEST_NAME
+    repo_doc: dict = {}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                repo_doc = loaded
+        except (OSError, ValueError, json.JSONDecodeError):
+            repo_doc = {}
+
+    modules_map = repo_doc.get("modules")
+    if not isinstance(modules_map, dict):
+        modules_map = {}
+
+    dev_str = "@developer"
+    for line in native_info["metadata"]:
+        if "meta developer:" in line.lower():
+            dev_str = line.split(":", 1)[1].strip() or dev_str
+            break
+
+    native_sha = hashlib.sha256(native_out.read_bytes()).hexdigest()
+    wrapper_sha = hashlib.sha256(wrapper_out.read_bytes()).hexdigest()
+    mod_entry: dict = {
+        "native": native_out.name,
+        "wrapper": wrapper_out.name,
+        "version": repr(native_info["version"]) if native_info["version"] is not None else None,
+        "developer": dev_str,
+        "sha256_native": native_sha,
+        "sha256_wrapper": wrapper_sha,
+        "updated_at": _format_iso_utc(),
+    }
+    if native_info.get("signature"):
+        mod_entry["signature_key_id"] = native_info["signature"]["key_id"]
+        mod_entry["signature_owner"] = native_info["signature"]["owner"]
+
+    modules_map[mod_class] = mod_entry
+    repo_doc = {
+        "format": REPO_MANIFEST_FORMAT,
+        "version": REPO_MANIFEST_VERSION,
+        "builder": {"name": "pypy_build", "version": TOOL_VERSION},
+        "default": repo_doc.get("default") or mod_class,
+        "modules": modules_map,
+    }
+    if norm_repo_url:
+        repo_doc["repo_url"] = norm_repo_url
+    manifest_path.write_text(
+        json.dumps(repo_doc, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    # Обновляем или создаём full.txt (индекс для .addrepo и PypyLoader)
+    index_path = target_dir / REPO_INDEX_NAME
+    existing_names: list[str] = []
+    if index_path.is_file():
+        for ln in index_path.read_text(encoding="utf-8-sig").splitlines():
+            clean = ln.strip()
+            if clean and clean not in existing_names:
+                existing_names.append(clean)
+    if mod_class not in existing_names:
+        existing_names.append(mod_class)
+    index_path.write_text("\n".join(existing_names) + "\n", encoding="utf-8")
+
+    # Копируем чистые исходники (если нужно и папка не совпадает с источником)
+    copied_sources: list[str] = []
+    if include_sources and source_path.is_dir():
+        src_dest = target_dir / source_path.name
+        copied_sources = _copy_clean_sources(
+            source_path,
+            src_dest,
+            skip_resolved={native_out.resolve(), wrapper_out.resolve()},
+        )
+
+    readme_path = target_dir / "README.md"
+    if write_readme and not readme_path.is_file():
+        readme_path.write_text(
+            _render_repo_readme(mod_class, native_info["version"], dev_str, norm_repo_url),
+            encoding="utf-8",
+        )
+
+    zip_path: Path | None = None
+    if zip_out:
+        zip_path = Path(zip_out).expanduser().resolve()
+        zip_path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for p in sorted(target_dir.rglob("*")):
+                if p.is_file() and "__pycache__" not in p.parts and p.resolve() != zip_path:
+                    zf.write(p, (Path(target_dir.name) / p.relative_to(target_dir)).as_posix())
+
+    return {
+        "class_name": mod_class,
+        "out_dir": target_dir,
+        "native": native_out,
+        "wrapper": wrapper_out,
+        "manifest": manifest_path,
+        "index": index_path,
+        "readme": readme_path if readme_path.is_file() else None,
+        "zip": zip_path,
+        "repo_url": norm_repo_url,
+        "copied_sources": copied_sources,
+        "native_info": native_info,
+        "wrapper_info": wrapper_info,
+    }
+
+
 # --- CLI --------------------------------------------------------------------
 def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -2316,6 +2612,7 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
         ),
         epilog=(
             "Другие подкоманды:\n"
+            "  pypy_build.py repo <source> [-o DIR] [--repo-url URL] [--zip FILE]\n"
             "  pypy_build.py init [Name] [-d DIR] [--developer @author] [-i]\n"
             "  pypy_build.py config [show | set <key> <val> | unset <key> | path]\n"
             "  pypy_build.py keygen [-o pypy_dev.pypykey] [--owner @author]\n"
@@ -2828,6 +3125,72 @@ def _run_unpack(argv: list[str]) -> int:
     return 0
 
 
+
+
+def _run_repo(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="pypy_build.py repo",
+        description=(
+            "Собирает готовую папку GitHub-репозитория для установки модуля по ссылке "
+            "(<ClassName>.pypy + <ClassName>.py + pypy.json + full.txt + README.md)."
+        ),
+    )
+    parser.add_argument("source", help="Папка модуля (с main.py) или одиночный .py-файл")
+    parser.add_argument("-o", "--out", dest="out_dir", help="Папка репозитория (по умолчанию ./<ClassName>_repo)")
+    parser.add_argument("--entry", help="Входной файл в корне папки")
+    parser.add_argument("--class-name", help="Имя класса модуля, если их несколько")
+    parser.add_argument("--repo-url", help="Ссылка на GitHub-репо (https://github.com/user/repo или user/repo)")
+    parser.add_argument("--update-url", help="Явный update_url (по умолчанию берётся --repo-url)")
+    parser.add_argument("--sign-key", help="Путь к приватному ключу .pypykey (подписывает .pypy)")
+    parser.add_argument("--expires-in", help="Срок жизни подписи (например 90d)")
+    parser.add_argument("--expires-at", help="Дата истечения подписи")
+    parser.add_argument("--revoke-url", help="URL списка отзыва ключей")
+    parser.add_argument("--optimize-assets", action="store_true", default=None, help="Сжать картинки в assets/")
+    parser.add_argument("--version-from-git", action="store_true", help="Версия из git-тега")
+    parser.add_argument("--no-sources", action="store_true", help="Не копировать папку исходников в репо")
+    parser.add_argument("--no-readme", action="store_true", help="Не создавать README.md")
+    parser.add_argument("--zip", dest="zip_out", help="Дополнительно упаковать репо в ZIP-архив")
+    args = parser.parse_args(argv)
+
+    eff_sign = _get_effective_setting("sign_key", args.sign_key)
+    eff_exp_in = args.expires_in if args.expires_in is not None else (
+        _get_effective_setting("expires_in") if (eff_sign and not args.expires_at) else None
+    )
+    eff_rev = _get_effective_setting("revoke_url", args.revoke_url) if eff_sign else None
+    eff_opt = bool(_get_effective_setting("optimize_assets", args.optimize_assets))
+
+    res = build_repo(
+        args.source,
+        out_dir=args.out_dir,
+        entry=args.entry,
+        class_name=args.class_name,
+        sign_key=eff_sign,
+        update_url=args.update_url,
+        repo_url=args.repo_url,
+        expires_in=eff_exp_in,
+        expires_at=args.expires_at,
+        revoke_url=eff_rev,
+        optimize_assets=eff_opt,
+        version_from_git=args.version_from_git,
+        include_sources=not args.no_sources,
+        write_readme=not args.no_readme,
+        zip_out=args.zip_out,
+    )
+    print(f"Модуль:     {res['class_name']}")
+    print(f"Репозиторий:{res['out_dir']}")
+    print(f"Нативный:   {res['native'].name} ({_human_size(res['native'].stat().st_size)})")
+    print(f"Wrapper:    {res['wrapper'].name} ({_human_size(res['wrapper'].stat().st_size)})")
+    print(f"Манифест:   {res['manifest'].name} + {res['index'].name}")
+    if res["zip"]:
+        print(f"ZIP-архив:  {res['zip']} ({_human_size(res['zip'].stat().st_size)})")
+    repo_u = res["repo_url"] or f"https://github.com/<user>/{res['class_name']}"
+    print("\nПосле публикации на GitHub:")
+    print(f"  С PypyLoader:    .dlm {repo_u}")
+    print(f"                   .pypydlm {repo_u}")
+    print(f"  Стоковый Heroku: .addrepo {repo_u}  &&  .dlm {res['class_name']}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -2835,6 +3198,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd, rest = raw_argv[0], raw_argv[1:]
             if cmd == "build":
                 return _run_build(rest)
+            if cmd == "repo":
+                return _run_repo(rest)
             if cmd == "init":
                 return _run_init(rest)
             if cmd == "config":

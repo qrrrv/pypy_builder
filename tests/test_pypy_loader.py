@@ -149,7 +149,7 @@ class FakeCore(loader.Module):
         mods.register_commands(pypy_inst)
         print("registered commands:", sorted(mods.commands))
         for cmd in (
-            "lm", "pypydlm", "pypyupdate", "pypyrollback", "pypytrust",
+            "lm", "dlm", "pypydlm", "pypyupdate", "pypyrollback", "pypytrust",
             "pypyinfo", "pypycat", "pypygrep", "pypypin", "pypyunpin",
             "pypyrm", "pypylog", "pypynotify", "pypybuild", "pypyclean", "pypystatus",
         ):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Полные офлайн-тесты PypyBuilder v0.5.0 и PypyLoader v1.3.0 (Heroku НЕ нужен).
+"""Полные офлайн-тесты PypyBuilder v0.6.0 и PypyLoader v1.4.0 (Heroku НЕ нужен).
 
 Запуск:
   PYTHONDONTWRITEBYTECODE=1 python3 tests/test_limits.py
@@ -689,6 +689,183 @@ async def test_full_loader_workflow():
     ok("полный workflow v1.3.0: banner, batch .pypydlm, cat/grep/hints, pin/notify, changelog, revoke-url/rollback, .pypybuild, .pypyrm --purge, .pypylog")
 
 
+
+
+def test_repo_builder_and_github_repo_dlm():
+    """Проверка pypy_build.py repo + установка по ссылке на GitHub-репо через .dlm / .pypydlm."""
+    # 1. Собираем репо из example/ и добавляем туда второй модуль
+    repo_dir = TMP / "gh_repo_out"
+    repo_zip = TMP / "gh_repo_out.zip"
+    assert pypy_build.main([
+        "repo",
+        str(BUILDER_DIR / "example"),
+        "-o", str(repo_dir),
+        "--repo-url", "qrrrv/PypyDemoRepo",
+        "--zip", str(repo_zip),
+    ]) == 0
+    assert (repo_dir / "PypyDemo.pypy").is_file()
+    assert (repo_dir / "PypyDemo.py").is_file()
+    assert (repo_dir / "pypy.json").is_file()
+    assert (repo_dir / "full.txt").is_file()
+    assert (repo_dir / "README.md").is_file()
+    assert repo_zip.is_file() and zipfile.is_zipfile(repo_zip)
+
+    # Второй модуль в тот же репо -> pypy.json и full.txt дополняются, default остаётся PypyDemo
+    mod2_src = TMP / "extra_repo_mod"
+    mod2_src.mkdir()
+    (mod2_src / "main.py").write_text(
+        "# meta developer: @JavaScript_XD\n__version__ = (1, 2, 0)\n"
+        "from .. import loader\n@loader.tds\nclass AlphaMod(loader.Module):\n    pass\n",
+        encoding="utf-8",
+    )
+    pypy_build.build_repo(str(mod2_src), out_dir=str(repo_dir), repo_url="https://github.com/qrrrv/PypyDemoRepo")
+    rjson = json.loads((repo_dir / "pypy.json").read_text(encoding="utf-8"))
+    assert rjson["default"] == "PypyDemo"
+    assert "PypyDemo" in rjson["modules"] and "AlphaMod" in rjson["modules"]
+    full_lines = (repo_dir / "full.txt").read_text(encoding="utf-8").splitlines()
+    assert "PypyDemo" in full_lines and "AlphaMod" in full_lines
+
+    demo_pypy_bytes = (repo_dir / "PypyDemo.pypy").read_bytes()
+    alpha_pypy_bytes = (repo_dir / "AlphaMod.pypy").read_bytes()
+    plain_py_bytes = (
+        b"# meta developer: @tester\nfrom .. import loader\n"
+        b"@loader.tds\nclass PlainMod(loader.Module):\n    pass\n"
+    )
+
+    # 2. Локальный mock-сервер, имитирующий raw.githubusercontent.com и api.github.com
+    routes = {
+        # Repo A: pypy.json (поддержка default + #AlphaMod + ветка /tree/dev)
+        "/raw/qrrrv/RepoManifest/main/pypy.json": (repo_dir / "pypy.json").read_bytes(),
+        "/raw/qrrrv/RepoManifest/main/PypyDemo.pypy": demo_pypy_bytes,
+        "/raw/qrrrv/RepoManifest/main/AlphaMod.pypy": alpha_pypy_bytes,
+        "/raw/qrrrv/RepoManifest/dev/pypy.json": json.dumps({"native": "AlphaMod.pypy"}).encode("utf-8"),
+        "/raw/qrrrv/RepoManifest/dev/AlphaMod.pypy": alpha_pypy_bytes,
+        # Repo B: только full.txt (как MOGGBattle!) — без pypy.json и без Releases
+        "/raw/qrrrv/RepoFullTxt/main/full.txt": b"PypyDemo\n",
+        "/raw/qrrrv/RepoFullTxt/main/PypyDemo.pypy": demo_pypy_bytes,
+        "/raw/qrrrv/RepoFullTxt/main/PypyDemo.py": (repo_dir / "PypyDemo.py").read_bytes(),
+        # Repo C: только GitHub Contents API (root + dist/)
+        "/api/repos/qrrrv/RepoContents/contents/": json.dumps([
+            {"type": "file", "name": "README.md", "download_url": "http://x/README.md"},
+            {"type": "dir", "name": "dist"},
+        ]).encode("utf-8"),
+        "/api/repos/qrrrv/RepoContents/contents/dist": json.dumps([
+            {"type": "file", "name": "AlphaMod.pypy", "download_url": "__BASE__/raw/qrrrv/RepoManifest/main/AlphaMod.pypy"},
+        ]).encode("utf-8"),
+        # Repo D: GitHub API упал 403, нет full.txt/pypy.json, но есть файл <repo>.py в корне
+        "/raw/qrrrv/PlainMod/main/PlainMod.py": plain_py_bytes,
+    }
+
+    class MockGHHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def _serve(self, send_body: bool):
+            path = self.path.split("?", 1)[0]
+            if path in routes:
+                base = f"http://127.0.0.1:{self.server.server_address[1]}"
+                data = routes[path].replace(b"__BASE__", base.encode("ascii"))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(data)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_HEAD(self):
+            self._serve(send_body=False)
+
+        def do_GET(self):
+            self._serve(send_body=True)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockGHHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    old_raw = PL.GITHUB_RAW_BASE
+    old_api = PL.GITHUB_API_BASE
+    PL.GITHUB_RAW_BASE = f"http://127.0.0.1:{port}/raw"
+    PL.GITHUB_API_BASE = f"http://127.0.0.1:{port}/api"
+    try:
+        # Проверка всех 4 стратегий раскрытия GitHub-репозитория
+        u1 = PL._resolve_smart_url_sync("https://github.com/qrrrv/RepoManifest")
+        assert u1.endswith("/raw/qrrrv/RepoManifest/main/PypyDemo.pypy"), u1
+
+        u2 = PL._resolve_smart_url_sync("https://github.com/qrrrv/RepoManifest#AlphaMod")
+        assert u2.endswith("/raw/qrrrv/RepoManifest/main/AlphaMod.pypy"), u2
+
+        u3 = PL._resolve_smart_url_sync("https://github.com/qrrrv/RepoManifest/tree/dev")
+        assert u3.endswith("/raw/qrrrv/RepoManifest/dev/AlphaMod.pypy"), u3
+
+        u4 = PL._resolve_smart_url_sync("https://github.com/qrrrv/RepoFullTxt")
+        assert u4.endswith("/raw/qrrrv/RepoFullTxt/main/PypyDemo.pypy"), u4
+
+        u5 = PL._resolve_smart_url_sync("https://github.com/qrrrv/RepoContents")
+        assert u5.endswith("/raw/qrrrv/RepoManifest/main/AlphaMod.pypy"), u5
+
+        u6 = PL._resolve_smart_url_sync("https://github.com/qrrrv/PlainMod")
+        assert u6.endswith("/raw/qrrrv/PlainMod/main/PlainMod.py"), u6
+
+        # 3. Проверка команды .dlm в PypyLoader: репо-ссылка + делегирование короткого имени в LoaderMod.dlmod
+        async def _check_dlm():
+            _reset_loaded()
+            loaded_docs = []
+            delegated = []
+
+            async def load_module(doc, message, save_fs=True):
+                loaded_docs.append(doc)
+                cls_hits = PL._CLASS_REF_RE.findall(doc)
+                cname = cls_hits[0] if cls_hits else "PlainMod"
+                (LOADED / f"{cname}_1.py").write_text(doc, encoding="utf-8")
+
+            async def core_dlmod(message):
+                delegated.append(message.args_raw)
+
+            async def check_pass(message):
+                return False
+
+            core = types.SimpleNamespace(
+                strings={"provide_module": "p", "loading_module_via_file": "l", "bad_unicode": "b"},
+                load_module=load_module,
+                dlmod=core_dlmod,
+                _check_pass=check_pass,
+            )
+            inst = PL.PypyLoader()
+            inst.mods = {"LoaderMod": core}
+
+            # a) .dlm по ссылке на репо -> ставит нативный .pypy и сохраняет repo URL в update_url!
+            ANSWERS.clear()
+            await inst.dlm(Msg(args_raw="https://github.com/qrrrv/RepoFullTxt", has_file=False))
+            assert len(loaded_docs) == 1 and "PypyDemo = getattr" in loaded_docs[0]
+            st = PL._load_state()
+            assert st["modules"]["PypyDemo"]["update_url"] == "https://github.com/qrrrv/RepoFullTxt"
+
+            # b) .dlm по короткому имени (.addrepo) -> отдаёт штатному LoaderMod.dlmod
+            await inst.dlm(Msg(args_raw="SomeShortName", has_file=False))
+            assert delegated == ["SomeShortName"]
+
+            # c) .dlm по ссылке на репо с обычным .py -> тоже ставит!
+            await inst.dlm(Msg(args_raw="https://github.com/qrrrv/PlainMod", has_file=False))
+            assert len(loaded_docs) == 2 and "class PlainMod" in loaded_docs[1]
+
+            # d) _check_pass блокирует .dlm с URL, если пароль не пройден
+            core._check_pass = lambda m: asyncio.sleep(0, result=True)
+            before_cnt = len(loaded_docs)
+            await inst.dlm(Msg(args_raw="https://github.com/qrrrv/RepoManifest", has_file=False))
+            assert len(loaded_docs) == before_cnt
+
+        asyncio.run(_check_dlm())
+    finally:
+        PL.GITHUB_RAW_BASE = old_raw
+        PL.GITHUB_API_BASE = old_api
+        srv.shutdown()
+        srv.server_close()
+
+    ok("pypy_build repo + умная установка по ссылке на GitHub-репо (.dlm / .pypydlm / #Mod / /tree/)")
+
+
 def main():
     try:
         test_limits_and_security()
@@ -697,6 +874,7 @@ def main():
         test_smart_github_url_rewrite()
         test_builder_qol()
         asyncio.run(test_full_loader_workflow())
+        test_repo_builder_and_github_repo_dlm()
         print(f"\nOK: {len(PASSED)} групп проверок")
     finally:
         shutil.rmtree(TMP, ignore_errors=True)

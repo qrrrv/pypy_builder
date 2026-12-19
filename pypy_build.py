@@ -19,7 +19,8 @@
   pypy_build.py revoke ...               # создать/обновить подписанный список отозванных ключей
   pypy_build.py verify-revocations <f>   # проверить подписанный список отозванных ключей
   pypy_build.py inspect <file.pypy>      # инспекция архива (подпись, срок, файлы, команды, AST)
-  pypy_build.py unpack <file.pypy>       # безопасная распаковка .pypy обратно в папку
+  pypy_build.py check-wm <target> ...    # проверить невидимые вотермарки (ZW / PNG LSB / AST)
+  pypy_build.py unpack <file.pypy>       # безопасная распаковка .pypy (с --key для --protect)
 """
 
 from __future__ import annotations
@@ -30,6 +31,9 @@ import base64
 import datetime
 import fnmatch
 import hashlib
+import hmac
+import struct
+import zlib
 import io
 import json
 import keyword
@@ -46,7 +50,7 @@ import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.6.0"
+TOOL_VERSION = "0.7.0"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
@@ -55,6 +59,17 @@ REPO_MANIFEST_FORMAT = "heroku-pypy-repo"
 REPO_MANIFEST_VERSION = 1
 REPO_MANIFEST_NAME = "pypy.json"
 REPO_INDEX_NAME = "full.txt"
+PROTECTED_PAYLOAD_NAME = "_pypy_protected.bin"
+PROTECTED_MAGIC = b"PYPYPROT1\x00"
+PROTECTED_VERSION = 1
+WM_PREFIX = "PYWM1"
+WM_SIG_DOMAIN = "pypy-wm-v1"
+WM_PNG_MAGIC = b"PYWM1\x00"
+ZW_ALPHABET = ("\u200b", "\u200c", "\u200d", "\u2060")
+ZW_START = "\u2060\u200b\u200d\u200c\u2060"
+ZW_END = "\u2060\u200c\u200d\u200b\u2060"
+FP_FORMAT = "heroku-pypy-fingerprint"
+FP_VERSION = 1
 PYPYIGNORE_NAME = ".pypyignore"
 REQUIREMENTS_NAME = "requirements.txt"
 SIG_DOMAIN = "heroku-pypy-sig-v1"
@@ -106,6 +121,9 @@ META_UPDATE_URL_RE = re.compile(
 META_REVOKE_URL_RE = re.compile(
     r"^#\s*meta\s+revoke_url:\s*(\S+)\s*$", re.IGNORECASE
 )
+META_BANNER_RE = re.compile(
+    r"^#\s*meta\s+banner:\s*(\S+)\s*$", re.IGNORECASE
+)
 
 SUBCOMMANDS = {
     "build",
@@ -119,6 +137,7 @@ SUBCOMMANDS = {
     "verify",
     "revoke",
     "verify-revocations",
+    "check-wm",
 }
 
 
@@ -487,6 +506,8 @@ def _canonical_signing_payload(
         "metadata": manifest.get("metadata") or [],
         "update_url": manifest.get("update_url"),
     }
+    if manifest.get("protected") is not None:
+        signed_manifest["protected"] = manifest["protected"]
     if use_v2 or signed_at is not None or expires_at is not None or revoke_url is not None:
         payload = {
             "domain": SIG_DOMAIN_V2,
@@ -1576,6 +1597,1034 @@ def _render_wrapper(
     )
 
 
+
+
+# --- Защита кода (--protect: AST-обфускация + RAM-only шифрование) ----------
+def _xor_bytes(data: bytes, key: bytes) -> bytes:
+    if len(data) != len(key):
+        raise ValueError("Длины data и key для XOR должны совпадать")
+    return bytes(a ^ b for a, b in zip(data, key))
+
+
+def _sha256_ctr_xor(data: bytes, enc_key: bytes, nonce: bytes) -> bytes:
+    out = bytearray(len(data))
+    mv = memoryview(data)
+    blocks = (len(data) + 31) // 32
+    for idx in range(blocks):
+        ks = hashlib.sha256(enc_key + nonce + idx.to_bytes(4, "big")).digest()
+        start = idx * 32
+        chunk = mv[start : start + 32]
+        for j, b in enumerate(chunk):
+            out[start + j] = b ^ ks[j]
+    return bytes(out)
+
+
+def _parse_lock_ids(spec: str | list[int] | None) -> list[int]:
+    if not spec:
+        return []
+    raw_items = spec if isinstance(spec, (list, tuple, set)) else re.split(r"[,\s;]+", str(spec).strip())
+    result: list[int] = []
+    seen: set[int] = set()
+    for item in raw_items:
+        s = str(item).strip()
+        if not s:
+            continue
+        if not s.isdigit() or int(s) <= 0:
+            raise BuildError(f"Некорректный Telegram ID в --lock-ids: {s!r}")
+        uid = int(s)
+        if uid not in seen:
+            seen.add(uid)
+            result.append(uid)
+    return result
+
+
+def _is_protected_docstring(node: ast.AST, parent: ast.AST | None) -> bool:
+    """Оставляем docstrings у классов-модулей и команд (@loader.command / *cmd) для .help."""
+    if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Constant):
+        return False
+    if not isinstance(node.value.value, str):
+        return False
+    if isinstance(parent, ast.ClassDef):
+        return any(_is_module_base(b) for b in parent.bases)
+    if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if any(_is_command_decorator(d) for d in parent.decorator_list):
+            return True
+        if parent.name.endswith("cmd") and len(parent.name) > 3:
+            return True
+    return False
+
+
+def _obfuscate_python_source(source: str, filename: str = "<mod>") -> str:
+    """Безопасная AST-обфускация (Python 3.10-3.14): убирает комменты, переименовывает локалы и кодирует строки."""
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError as exc:
+        raise BuildError(f"Синтаксическая ошибка в {filename} при обфускации: {exc}") from exc
+
+    preserved_doc_ids: set[int] = set()
+
+    def _strip_docs(node: ast.AST) -> None:
+        body = getattr(node, "body", None)
+        if isinstance(body, list) and body:
+            first = body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                if _is_protected_docstring(first, node):
+                    preserved_doc_ids.add(id(first.value))
+                else:
+                    if len(body) > 1:
+                        body.pop(0)
+                    elif not isinstance(node, ast.Module):
+                        body[0] = ast.Pass()
+        for child in ast.iter_child_nodes(node):
+            _strip_docs(child)
+
+    _strip_docs(tree)
+
+    obf_counter = [0]
+
+    def _next_id() -> str:
+        obf_counter[0] += 1
+        h = hashlib.sha256(f"{filename}:{obf_counter[0]}".encode("utf-8")).hexdigest()[:6]
+        return f"_0x{h}"
+
+    unsafe_dynamic = {"locals", "vars", "eval", "exec", "dir"}
+
+    class _LocalRenamer(ast.NodeTransformer):
+        def _process_func(self, fn: ast.FunctionDef | ast.AsyncFunctionDef):
+            has_nested_or_dyn = False
+            globals_nonlocals: set[str] = set()
+            imported_names: set[str] = set()
+            comp_targets: set[str] = set()
+
+            for sub in ast.walk(fn):
+                if sub is fn:
+                    continue
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    has_nested_or_dyn = True
+                    break
+                if isinstance(sub, ast.Call):
+                    cn = _call_name(sub.func)
+                    if cn in unsafe_dynamic:
+                        has_nested_or_dyn = True
+                        break
+                elif isinstance(sub, (ast.Global, ast.Nonlocal)):
+                    globals_nonlocals.update(sub.names)
+                elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+                    for al in sub.names:
+                        imported_names.add((al.asname or al.name.split(".")[0]))
+                elif isinstance(sub, ast.comprehension):
+                    for n in ast.walk(sub.target):
+                        if isinstance(n, ast.Name):
+                            comp_targets.add(n.id)
+
+            if has_nested_or_dyn:
+                return fn
+
+            params: set[str] = {"self", "cls"}
+            a = fn.args
+            for arg in list(a.posonlyargs) + list(a.args) + list(a.kwonlyargs):
+                params.add(arg.arg)
+            if a.vararg:
+                params.add(a.vararg.arg)
+            if a.kwarg:
+                params.add(a.kwarg.arg)
+
+            blocked = params | globals_nonlocals | imported_names | comp_targets
+            rename_map: dict[str, str] = {}
+            for sub in ast.walk(fn):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    if (
+                        sub.id not in blocked
+                        and not sub.id.startswith("__")
+                        and sub.id not in rename_map
+                    ):
+                        rename_map[sub.id] = _next_id()
+                elif isinstance(sub, ast.ExceptHandler) and isinstance(sub.name, str):
+                    if sub.name not in blocked and not sub.name.startswith("__"):
+                        rename_map.setdefault(sub.name, _next_id())
+
+            if not rename_map:
+                return fn
+
+            for sub in ast.walk(fn):
+                if isinstance(sub, ast.Name) and sub.id in rename_map:
+                    sub.id = rename_map[sub.id]
+                elif isinstance(sub, ast.ExceptHandler) and isinstance(sub.name, str) and sub.name in rename_map:
+                    sub.name = rename_map[sub.name]
+            return fn
+
+        def visit_FunctionDef(self, node: ast.FunctionDef):
+            node = self._process_func(node)
+            return self.generic_visit(node)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
+            node = self._process_func(node)
+            return self.generic_visit(node)
+
+    tree = _LocalRenamer().visit(tree)
+
+    helper_name = "_pypy_s"
+    encoded_any = [False]
+    str_seed = int.from_bytes(hashlib.sha256(filename.encode("utf-8")).digest()[:2], "big") % 251 + 3
+
+    class _StrEncoder(ast.NodeTransformer):
+        def visit_JoinedStr(self, node: ast.JoinedStr):
+            return node
+
+        def visit_AnnAssign(self, node: ast.AnnAssign):
+            node.target = self.visit(node.target)
+            if node.value is not None:
+                node.value = self.visit(node.value)
+            return node
+
+        def visit_FunctionDef(self, node: ast.FunctionDef):
+            node.decorator_list = [self.visit(d) for d in node.decorator_list]
+            node.args.defaults = [self.visit(d) for d in node.args.defaults]
+            node.args.kw_defaults = [
+                self.visit(d) if d is not None else None for d in node.args.kw_defaults
+            ]
+            node.body = [self.visit(s) for s in node.body]
+            return node
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
+            node.decorator_list = [self.visit(d) for d in node.decorator_list]
+            node.args.defaults = [self.visit(d) for d in node.args.defaults]
+            node.args.kw_defaults = [
+                self.visit(d) if d is not None else None for d in node.args.kw_defaults
+            ]
+            node.body = [self.visit(s) for s in node.body]
+            return node
+
+        def visit_Match(self, node):
+            node.subject = self.visit(node.subject)
+            for case in node.cases:
+                if case.guard is not None:
+                    case.guard = self.visit(case.guard)
+                case.body = [self.visit(s) for s in case.body]
+            return node
+
+        def visit_Constant(self, node: ast.Constant):
+            if (
+                isinstance(node.value, str)
+                and len(node.value) >= 3
+                and id(node) not in preserved_doc_ids
+            ):
+                raw = node.value.encode("utf-8")
+                k = (str_seed + len(raw) * 17) & 0xFF
+                enc = bytes(b ^ ((k + i * 31) & 0xFF) for i, b in enumerate(raw))
+                encoded_any[0] = True
+                return ast.Call(
+                    func=ast.Name(id=helper_name, ctx=ast.Load()),
+                    args=[ast.Constant(value=enc), ast.Constant(value=k)],
+                    keywords=[],
+                )
+            return node
+
+    tree = _StrEncoder().visit(tree)
+
+    if encoded_any[0]:
+        helper_ast = ast.parse(
+            f"def {helper_name}(_d,_k):\n"
+            "    return bytes(_b^((_k+_i*31)&255) for _i,_b in enumerate(_d)).decode('utf-8')\n"
+        ).body[0]
+        insert_pos = 0
+        while insert_pos < len(tree.body):
+            stmt = tree.body[insert_pos]
+            if (
+                insert_pos == 0
+                and isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                insert_pos += 1
+                continue
+            if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+                insert_pos += 1
+                continue
+            break
+        tree.body.insert(insert_pos, helper_ast)
+
+    ast.fix_missing_locations(tree)
+    result = ast.unparse(tree) + "\n"
+    try:
+        compile(result, filename, "exec")
+    except SyntaxError as exc:
+        raise BuildError(f"Внутренняя ошибка AST-обфускации {filename}: {exc}") from exc
+    return result
+
+
+def _protect_module_files(
+    files: dict[str, bytes],
+    *,
+    class_name: str,
+    entry_name: str,
+    obfuscate: bool = True,
+    lock_ids: list[int] | None = None,
+    sign_key_info: dict | None = None,
+) -> tuple[dict[str, bytes], dict]:
+    """Шифрует все .py модуля (кроме libs/) в _pypy_protected.bin для RAM-only загрузки."""
+    outer_files: dict[str, bytes] = {}
+    inner_py: dict[str, bytes] = {}
+
+    for rel, data in sorted(files.items()):
+        parts = PurePosixPath(rel).parts
+        is_libs = bool(parts and parts[0] == "libs")
+        if rel.endswith(".py") and not is_libs:
+            if obfuscate and rel != "__init__.py" and data.strip():
+                text = data.decode("utf-8-sig")
+                obf = _obfuscate_python_source(text, filename=rel)
+                inner_py[rel] = obf.encode("utf-8")
+            else:
+                inner_py[rel] = data
+        else:
+            outer_files[rel] = data
+
+    if "__init__.py" not in inner_py:
+        inner_py["__init__.py"] = b""
+    if entry_name not in inner_py:
+        raise BuildError(f"Входной файл {entry_name!r} не попал в защищённый контейнер")
+
+    plain_inner_zip = _make_zip(inner_py)
+    master_key = secrets.token_bytes(32)
+    salt = secrets.token_bytes(32)
+    nonce = secrets.token_bytes(16)
+
+    derived = hashlib.pbkdf2_hmac("sha256", master_key, salt, 20000, dklen=64)
+    enc_key, mac_key = derived[:32], derived[32:]
+    ciphertext = _sha256_ctr_xor(plain_inner_zip, enc_key, nonce)
+    tag = hmac.new(mac_key, PROTECTED_MAGIC + salt + nonce + ciphertext, hashlib.sha256).digest()
+    container = PROTECTED_MAGIC + salt + nonce + tag + ciphertext
+    outer_files[PROTECTED_PAYLOAD_NAME] = container
+
+    entry_stem = entry_name[:-3]
+    uids = lock_ids or []
+    prot_meta: dict = {
+        "version": PROTECTED_VERSION,
+        "cipher": "sha256-ctr-hmac",
+        "payload": PROTECTED_PAYLOAD_NAME,
+        "obfuscated": bool(obfuscate),
+        "protected_count": len(inner_py),
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "tag": tag.hex(),
+        "lock_mode": "tg_id" if uids else "open",
+    }
+
+    if uids:
+        locked_entries = []
+        for uid in uids:
+            id_hash = hashlib.sha256(salt + str(uid).encode("ascii")).hexdigest()[:16]
+            wrap_key = hashlib.pbkdf2_hmac(
+                "sha256", f"pypy-tgid:{uid}".encode("ascii"), salt, 20000, dklen=32
+            )
+            wrapped = _xor_bytes(master_key, wrap_key)
+            wmac = hmac.new(wrap_key, master_key, hashlib.sha256).hexdigest()[:16]
+            locked_entries.append(
+                {
+                    "id_hash": id_hash,
+                    "wrapped": base64.b64encode(wrapped).decode("ascii"),
+                    "mac": wmac,
+                }
+            )
+        prot_meta["locked_keys"] = locked_entries
+    else:
+        mask_key = hashlib.pbkdf2_hmac(
+            "sha256",
+            f"pypy-prot-v1:{class_name}:{entry_stem}".encode("utf-8"),
+            salt,
+            10000,
+            dklen=32,
+        )
+        prot_meta["key_blob"] = base64.b64encode(_xor_bytes(master_key, mask_key)).decode("ascii")
+
+    if sign_key_info:
+        owner_key = hashlib.sha256(b"pypy-owner-unwrap:" + sign_key_info["seed"]).digest()
+        prot_meta["owner_key_id"] = sign_key_info["key_id"]
+        prot_meta["owner_wrapped"] = base64.b64encode(
+            _xor_bytes(master_key, owner_key)
+        ).decode("ascii")
+        prot_meta["owner_mac"] = hmac.new(
+            owner_key, master_key, hashlib.sha256
+        ).hexdigest()[:16]
+
+    return outer_files, prot_meta
+
+
+def _decrypt_protected_container(
+    container: bytes,
+    prot_meta: dict,
+    *,
+    owner_key_info: dict | None = None,
+    tg_id: int | None = None,
+    class_name: str = "",
+    entry_name: str = "main.py",
+) -> bytes:
+    """Расшифровывает _pypy_protected.bin и возвращает байты внутреннего zip."""
+    if not container.startswith(PROTECTED_MAGIC):
+        raise BuildError("Повреждён заголовок защищённого контейнера")
+    hdr_len = len(PROTECTED_MAGIC) + 32 + 16 + 32
+    if len(container) <= hdr_len:
+        raise BuildError("Защищённый контейнер обрезан")
+    pos = len(PROTECTED_MAGIC)
+    salt = container[pos : pos + 32]
+    nonce = container[pos + 32 : pos + 48]
+    tag = container[pos + 48 : pos + 80]
+    ciphertext = container[pos + 80 :]
+
+    master_key: bytes | None = None
+    if owner_key_info and prot_meta.get("owner_wrapped"):
+        owner_key = hashlib.sha256(b"pypy-owner-unwrap:" + owner_key_info["seed"]).digest()
+        cand = _xor_bytes(base64.b64decode(prot_meta["owner_wrapped"]), owner_key)
+        expected_mac = hmac.new(owner_key, cand, hashlib.sha256).hexdigest()[:16]
+        if hmac.compare_digest(expected_mac, str(prot_meta.get("owner_mac") or "")):
+            master_key = cand
+        else:
+            raise BuildError("Переданный .pypykey не подходит для расшифровки этого защищённого архива")
+    elif prot_meta.get("lock_mode") == "tg_id":
+        if tg_id is None:
+            raise BuildError("Архив привязан к Telegram ID — укажи --key (ключ владельца) для распаковки")
+        id_hash = hashlib.sha256(salt + str(tg_id).encode("ascii")).hexdigest()[:16]
+        for entry in prot_meta.get("locked_keys") or []:
+            if entry.get("id_hash") == id_hash:
+                wrap_key = hashlib.pbkdf2_hmac(
+                    "sha256", f"pypy-tgid:{tg_id}".encode("ascii"), salt, 20000, dklen=32
+                )
+                cand = _xor_bytes(base64.b64decode(entry["wrapped"]), wrap_key)
+                if hmac.compare_digest(
+                    hmac.new(wrap_key, cand, hashlib.sha256).hexdigest()[:16],
+                    str(entry.get("mac") or ""),
+                ):
+                    master_key = cand
+                    break
+        if master_key is None:
+            raise BuildError(f"Telegram ID {tg_id} не авторизован для этого защищённого архива")
+    elif prot_meta.get("lock_mode") == "open" and owner_key_info is None:
+        raise BuildError(
+            "Архив защищён (--protect): исходный код зашифрован. "
+            "Для распаковки укажи приватный ключ владельца (--key dev.pypykey), которым собирался архив."
+        )
+
+    if master_key is None:
+        raise BuildError("Не удалось получить ключ расшифровки защищённого архива")
+
+    derived = hashlib.pbkdf2_hmac("sha256", master_key, salt, 20000, dklen=64)
+    enc_key, mac_key = derived[:32], derived[32:]
+    expected_tag = hmac.new(
+        mac_key, PROTECTED_MAGIC + salt + nonce + ciphertext, hashlib.sha256
+    ).digest()
+    if not hmac.compare_digest(tag, expected_tag):
+        raise BuildError("Нарушена целостность защищённого контейнера (неверный HMAC)")
+    return _sha256_ctr_xor(ciphertext, enc_key, nonce)
+
+
+# --- 3-слойные невидимые вотермарки (--watermark + check-wm) ----------------
+def _build_wm_payload(
+    author: str,
+    module_name: str,
+    *,
+    sign_key_info: dict | None = None,
+    date_str: str | None = None,
+) -> bytes:
+    d_str = date_str or datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+    clean_author = author.strip().replace("|", "_") or "@developer"
+    clean_mod = module_name.strip().replace("|", "_") or "Module"
+    if sign_key_info:
+        kid = sign_key_info["key_id"]
+        msg = f"{WM_SIG_DOMAIN}|{clean_author}|{clean_mod}|{d_str}|{kid}".encode("utf-8")
+        sig = base64.b64encode(ed25519_sign(sign_key_info["seed"], msg)).decode("ascii")
+        token = f"{WM_PREFIX}|{clean_author}|{clean_mod}|{d_str}|{kid}|{sig}"
+    else:
+        msg = f"{WM_SIG_DOMAIN}|{clean_author}|{clean_mod}|{d_str}|".encode("utf-8")
+        h = hashlib.sha256(msg).hexdigest()[:16]
+        token = f"{WM_PREFIX}|{clean_author}|{clean_mod}|{d_str}||{h}"
+    comp = zlib.compress(token.encode("utf-8"), 9)
+    crc = struct.pack(">I", zlib.crc32(comp) & 0xFFFFFFFF)
+    return comp + crc
+
+
+def _parse_wm_payload(
+    blob: bytes,
+    *,
+    expected_pubkey_b64: str | None = None,
+    key_info: dict | None = None,
+) -> dict | None:
+    if len(blob) < 6:
+        return None
+    comp, crc_raw = blob[:-4], blob[-4:]
+    if struct.unpack(">I", crc_raw)[0] != (zlib.crc32(comp) & 0xFFFFFFFF):
+        return None
+    try:
+        token = zlib.decompress(comp).decode("utf-8")
+    except Exception:
+        return None
+    parts = token.split("|")
+    if len(parts) != 6 or parts[0] != WM_PREFIX:
+        return None
+    _prefix, author, mod_name, date_str, kid, sig_or_hash = parts
+    msg = f"{WM_SIG_DOMAIN}|{author}|{mod_name}|{date_str}|{kid}".encode("utf-8")
+
+    verified: bool | None = None
+    if kid:
+        pub_b64 = expected_pubkey_b64 or (key_info["public_key"] if key_info else None)
+        if pub_b64:
+            try:
+                pub_bytes, _cp, exp_kid = _decode_ed25519_pubkey(pub_b64)
+                sig_bytes = base64.b64decode(sig_or_hash, validate=True)
+                verified = (exp_kid == kid) and ed25519_verify(pub_bytes, msg, sig_bytes)
+            except Exception:
+                verified = False
+    else:
+        verified = hashlib.sha256(msg).hexdigest()[:16] == sig_or_hash
+
+    return {
+        "author": author,
+        "module": mod_name,
+        "date": date_str,
+        "key_id": kid or None,
+        "signed": bool(kid),
+        "verified": verified,
+    }
+
+
+def _encode_zw(blob: bytes) -> str:
+    chars = [ZW_START]
+    for b in blob:
+        chars.append(ZW_ALPHABET[(b >> 6) & 3])
+        chars.append(ZW_ALPHABET[(b >> 4) & 3])
+        chars.append(ZW_ALPHABET[(b >> 2) & 3])
+        chars.append(ZW_ALPHABET[b & 3])
+    chars.append(ZW_END)
+    return "".join(chars)
+
+
+_ZW_TO_BITS = {ch: idx for idx, ch in enumerate(ZW_ALPHABET)}
+_ZW_FRAME_RE = re.compile(
+    re.escape(ZW_START) + r"([\u200b\u200c\u200d\u2060]+)" + re.escape(ZW_END)
+)
+
+
+def _extract_zw_watermarks(
+    text: str,
+    *,
+    expected_pubkey_b64: str | None = None,
+    key_info: dict | None = None,
+) -> list[dict]:
+    found: list[dict] = []
+    seen_keys: set[tuple] = set()
+    for match in _ZW_FRAME_RE.finditer(text):
+        body = match.group(1)
+        if len(body) % 4 != 0:
+            continue
+        buf = bytearray()
+        for i in range(0, len(body), 4):
+            val = (
+                (_ZW_TO_BITS[body[i]] << 6)
+                | (_ZW_TO_BITS[body[i + 1]] << 4)
+                | (_ZW_TO_BITS[body[i + 2]] << 2)
+                | _ZW_TO_BITS[body[i + 3]]
+            )
+            buf.append(val)
+        parsed = _parse_wm_payload(
+            bytes(buf), expected_pubkey_b64=expected_pubkey_b64, key_info=key_info
+        )
+        if parsed:
+            sig_k = (parsed["author"], parsed["module"], parsed["date"], parsed["key_id"])
+            if sig_k not in seen_keys:
+                seen_keys.add(sig_k)
+                found.append(parsed)
+    return found
+
+
+def _inject_zw_into_python(source: str, wm_blob: bytes, filename: str = "<mod>") -> tuple[str, int]:
+    """Встраивает невидимую Zero-Width вотермарку ТОЛЬКО в безопасные места (docstrings, не-name strings, комментарии)."""
+    zw = _encode_zw(wm_blob)
+    lines = source.splitlines(keepends=True)
+    if not lines:
+        return source, 0
+
+    line_offsets = [0]
+    for ln in lines:
+        line_offsets.append(line_offsets[-1] + len(ln))
+
+    doc_spans: set[tuple[int, int]] = set()
+    ui_str_spans: set[tuple[int, int]] = set()
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError:
+        return source, 0
+
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if isinstance(body, list) and body:
+            first = body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+                and len(first.value.value) >= 6
+            ):
+                doc_spans.add((first.value.lineno, first.value.col_offset))
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+            if any(
+                isinstance(t, ast.Name) and t.id in {"strings", "strings_ru"}
+                for t in node.targets
+            ):
+                for k_node, v_node in zip(node.value.keys, node.value.values):
+                    if (
+                        isinstance(k_node, ast.Constant)
+                        and isinstance(k_node.value, str)
+                        and k_node.value.lower() != "name"
+                        and isinstance(v_node, ast.Constant)
+                        and isinstance(v_node.value, str)
+                        and len(v_node.value) >= 12
+                    ):
+                        ui_str_spans.add((v_node.lineno, v_node.col_offset))
+
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, IndentationError):
+        return source, 0
+
+    triple_quotes = ('"' * 3, "'" * 3)
+    single_quotes = ('"', "'")
+    targets: list[tuple[int, int]] = []
+    comment_targets: list[int] = []
+
+    for tok in tokens:
+        if tok.type == tokenize.COMMENT:
+            txt = tok.string.strip()
+            if (
+                len(txt) >= 12
+                and not META_RE.match(txt)
+                and not txt.startswith("#!")
+                and "coding" not in txt.lower()
+            ):
+                end_row, end_col = tok.end
+                comment_targets.append(line_offsets[end_row - 1] + end_col)
+            continue
+        if tok.type != tokenize.STRING:
+            continue
+        span = tok.start
+        if span not in doc_spans and span not in ui_str_spans:
+            continue
+        raw_tok = tok.string
+        m_pref = re.match(r"^([a-zA-Z]*)", raw_tok)
+        pref = m_pref.group(1).lower() if m_pref else ""
+        if any(ch in pref for ch in ("b", "r", "f")):
+            continue
+        body = raw_tok[len(pref) :]
+        if body.startswith(triple_quotes):
+            qlen = 3
+        elif body.startswith(single_quotes):
+            qlen = 1
+        else:
+            continue
+        inner = body[qlen:-qlen]
+        if len(inner) < 6 or inner.endswith("\\"):
+            continue
+        end_row, end_col = tok.end
+        insert_at = line_offsets[end_row - 1] + end_col - qlen
+        prio = 1 if span in doc_spans else 2
+        targets.append((insert_at, prio))
+
+    if targets:
+        targets.sort(key=lambda x: (x[1], x[0]))
+        chosen_offsets = sorted({pos for pos, _ in targets[:2]}, reverse=True)
+    elif comment_targets:
+        chosen_offsets = [comment_targets[0]]
+    else:
+        return source, 0
+
+    out = source
+    for pos in chosen_offsets:
+        out = out[:pos] + zw + out[pos:]
+
+    try:
+        compile(out, filename, "exec")
+    except SyntaxError:
+        return source, 0
+    return out, len(chosen_offsets)
+
+
+def _embed_png_lsb_watermark(png_bytes: bytes, wm_blob: bytes) -> tuple[bytes, bool]:
+    """Слой 2: стеганография в младшие биты RGB пикселей PNG (визуально неотличимо)."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return png_bytes, False
+
+    packet = WM_PNG_MAGIC + struct.pack(">H", len(wm_blob)) + wm_blob
+    bits: list[int] = []
+    for byte in packet:
+        for shift in range(7, -1, -1):
+            bits.append((byte >> shift) & 1)
+
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            img.load()
+            has_alpha = img.mode in ("RGBA", "LA") or (
+                img.mode == "P" and "transparency" in img.info
+            )
+            work = img.convert("RGBA" if has_alpha else "RGB")
+            w, h = work.size
+            if w * h * 3 < len(bits):
+                return png_bytes, False
+            px = list(work.getdata())
+            bit_idx = 0
+            new_px = []
+            for pix in px:
+                if bit_idx >= len(bits):
+                    new_px.append(pix)
+                    continue
+                r, g, b = pix[0], pix[1], pix[2]
+                if bit_idx < len(bits):
+                    r = (r & 0xFE) | bits[bit_idx]
+                    bit_idx += 1
+                if bit_idx < len(bits):
+                    g = (g & 0xFE) | bits[bit_idx]
+                    bit_idx += 1
+                if bit_idx < len(bits):
+                    b = (b & 0xFE) | bits[bit_idx]
+                    bit_idx += 1
+                new_px.append((r, g, b, pix[3]) if has_alpha else (r, g, b))
+            work.putdata(new_px)
+            out = io.BytesIO()
+            work.save(out, format="PNG", optimize=True)
+            return out.getvalue(), True
+    except Exception:
+        return png_bytes, False
+
+
+def _extract_png_lsb_watermark(
+    png_bytes: bytes,
+    *,
+    expected_pubkey_b64: str | None = None,
+    key_info: dict | None = None,
+) -> dict | None:
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            img.load()
+            work = img.convert("RGB")
+            px = work.getdata()
+            header_bits = (len(WM_PNG_MAGIC) + 2) * 8
+            raw_bits: list[int] = []
+            needed_bits: int | None = None
+            for r, g, b in px:
+                raw_bits.append(r & 1)
+                raw_bits.append(g & 1)
+                raw_bits.append(b & 1)
+                if needed_bits is None and len(raw_bits) >= header_bits:
+                    hdr = bytearray()
+                    for i in range(0, header_bits, 8):
+                        v = 0
+                        for j in range(8):
+                            v = (v << 1) | raw_bits[i + j]
+                        hdr.append(v)
+                    if bytes(hdr[: len(WM_PNG_MAGIC)]) != WM_PNG_MAGIC:
+                        return None
+                    plen = struct.unpack(">H", bytes(hdr[len(WM_PNG_MAGIC) :]))[0]
+                    if plen < 6 or plen > 4096:
+                        return None
+                    needed_bits = header_bits + plen * 8
+                if needed_bits is not None and len(raw_bits) >= needed_bits:
+                    break
+            if needed_bits is None or len(raw_bits) < needed_bits:
+                return None
+            payload = bytearray()
+            for i in range(header_bits, needed_bits, 8):
+                v = 0
+                for j in range(8):
+                    v = (v << 1) | raw_bits[i + j]
+                payload.append(v)
+            return _parse_wm_payload(
+                bytes(payload), expected_pubkey_b64=expected_pubkey_b64, key_info=key_info
+            )
+    except Exception:
+        return None
+
+
+def _ast_struct_tokens(node: ast.AST) -> list[str]:
+    """Извлекает последовательность структурных AST-токенов без имён переменных, комментов и констант."""
+    tokens: list[str] = []
+
+    def _walk(n: ast.AST):
+        tname = type(n).__name__
+        if isinstance(n, ast.BinOp):
+            tokens.append(f"BinOp:{type(n.op).__name__}")
+        elif isinstance(n, ast.UnaryOp):
+            tokens.append(f"UnaryOp:{type(n.op).__name__}")
+        elif isinstance(n, ast.BoolOp):
+            tokens.append(f"BoolOp:{type(n.op).__name__}")
+        elif isinstance(n, ast.Compare):
+            ops = ",".join(type(o).__name__ for o in n.ops)
+            tokens.append(f"Compare:{ops}")
+        elif isinstance(n, ast.Constant):
+            tokens.append(f"Const:{type(n.value).__name__}")
+        elif isinstance(n, (ast.Load, ast.Store, ast.Del, ast.alias, ast.arg, ast.arguments)):
+            pass
+        else:
+            tokens.append(tname)
+        for child in ast.iter_child_nodes(n):
+            if (
+                isinstance(child, ast.Expr)
+                and isinstance(child.value, ast.Constant)
+                and isinstance(child.value.value, str)
+            ):
+                continue
+            _walk(child)
+
+    _walk(node)
+    return tokens
+
+
+def _shingles_from_tokens(tokens: list[str], k: int = 5) -> list[str]:
+    if len(tokens) < k:
+        return [hashlib.sha256(",".join(tokens).encode("ascii")).hexdigest()[:12]] if tokens else []
+    hashes = {
+        hashlib.sha256(",".join(tokens[i : i + k]).encode("ascii")).hexdigest()[:12]
+        for i in range(len(tokens) - k + 1)
+    }
+    return sorted(hashes)
+
+
+def compute_ast_fingerprint(
+    py_sources: dict[str, str], *, module_name: str = "", author: str = ""
+) -> dict:
+    """Слой 3: структурный AST-отпечаток (переживает black/ruff и переименование всех переменных)."""
+    all_shingles: set[str] = set()
+    functions: dict[str, list[str]] = {}
+    for rel, src in sorted(py_sources.items()):
+        try:
+            tree = ast.parse(src, filename=rel)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                toks = _ast_struct_tokens(node)
+                if len(toks) >= 8:
+                    sh = _shingles_from_tokens(toks, k=5)
+                    key = f"{rel}:{node.name}"
+                    functions[key] = sh
+                    all_shingles.update(sh)
+        mod_toks = _ast_struct_tokens(tree)
+        all_shingles.update(_shingles_from_tokens(mod_toks, k=5))
+
+    return {
+        "format": FP_FORMAT,
+        "version": FP_VERSION,
+        "module": module_name,
+        "author": author,
+        "created_at": _format_iso_utc(),
+        "shingles": sorted(all_shingles),
+        "functions": functions,
+    }
+
+
+def compare_ast_fingerprints(ref_fp: dict, suspect_fp: dict) -> dict:
+    ref_set = set(ref_fp.get("shingles") or [])
+    sus_set = set(suspect_fp.get("shingles") or [])
+    if not ref_set:
+        return {"similarity": 0.0, "matched_shingles": 0, "total_ref": 0, "matched_functions": []}
+
+    common = ref_set & sus_set
+    overall = len(common) / len(ref_set)
+
+    matched_funcs: list[tuple[str, str, float]] = []
+    ref_funcs = ref_fp.get("functions") or {}
+    sus_funcs = suspect_fp.get("functions") or {}
+    for rname, rsh in ref_funcs.items():
+        rset = set(rsh)
+        if len(rset) < 4:
+            continue
+        best_score = 0.0
+        best_sus = ""
+        for sname, ssh in sus_funcs.items():
+            sset = set(ssh)
+            if not sset:
+                continue
+            sc = len(rset & sset) / len(rset)
+            if sc > best_score:
+                best_score = sc
+                best_sus = sname
+        if best_score >= 0.55:
+            matched_funcs.append((rname, best_sus, best_score))
+    matched_funcs.sort(key=lambda x: -x[2])
+
+    return {
+        "similarity": overall,
+        "matched_shingles": len(common),
+        "total_ref": len(ref_set),
+        "matched_functions": matched_funcs[:12],
+    }
+
+
+def _apply_watermarks(
+    files: dict[str, bytes],
+    *,
+    author: str,
+    class_name: str,
+    sign_key_info: dict | None = None,
+) -> tuple[dict[str, bytes], dict, list[str]]:
+    """Применяет все 3 слоя невидимой вотермарки к словарю файлов перед упаковкой."""
+    wm_blob = _build_wm_payload(author, class_name, sign_key_info=sign_key_info)
+    updated = dict(files)
+    py_sources: dict[str, str] = {}
+    zw_files = 0
+    png_files = 0
+    warnings: list[str] = []
+
+    for rel, data in sorted(files.items()):
+        parts = PurePosixPath(rel).parts
+        if parts and parts[0] == "libs":
+            continue
+        if rel.endswith(".py") and data.strip():
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                continue
+            py_sources[rel] = text
+            wm_text, count = _inject_zw_into_python(text, wm_blob, filename=rel)
+            if count > 0:
+                updated[rel] = wm_text.encode("utf-8")
+                zw_files += 1
+        elif rel.lower().endswith(".png"):
+            new_png, ok_png = _embed_png_lsb_watermark(data, wm_blob)
+            if ok_png:
+                updated[rel] = new_png
+                png_files += 1
+
+    if any(r.lower().endswith(".png") for r in files) and png_files == 0:
+        warnings.append("PNG LSB вотермарка не применена (установи Pillow: pip install pillow)")
+
+    fp_doc = compute_ast_fingerprint(py_sources, module_name=class_name, author=author)
+    wm_report = {
+        "author": author,
+        "module": class_name,
+        "signed": bool(sign_key_info),
+        "key_id": sign_key_info["key_id"] if sign_key_info else None,
+        "zw_files": zw_files,
+        "png_files": png_files,
+        "fingerprint": fp_doc,
+    }
+    return updated, wm_report, warnings
+
+
+def _collect_target_for_wm_check(target_path: str) -> tuple[dict[str, str], dict[str, bytes]]:
+    """Собирает .py тексты и .png байты из одиночного файла, папки или .pypy-архива."""
+    p = Path(target_path).expanduser().resolve()
+    if not p.exists():
+        raise BuildError(f"Путь не найден: {p}")
+    py_map: dict[str, str] = {}
+    png_map: dict[str, bytes] = {}
+
+    if p.is_dir():
+        for f in sorted(p.rglob("*")):
+            if not f.is_file() or f.is_symlink() or "__pycache__" in f.parts:
+                continue
+            rel = f.relative_to(p).as_posix()
+            if f.suffix.lower() == ".py":
+                try:
+                    py_map[rel] = f.read_text(encoding="utf-8-sig")
+                except UnicodeDecodeError:
+                    pass
+            elif f.suffix.lower() == ".png":
+                png_map[rel] = f.read_bytes()
+        return py_map, png_map
+
+    if p.suffix.lower() == ".png":
+        png_map[p.name] = p.read_bytes()
+        return py_map, png_map
+
+    if p.suffix.lower() == ".py":
+        raw = p.read_bytes()
+        text = raw.decode("utf-8-sig", errors="replace")
+        py_map[p.name] = text
+        if "_PYPY_PAYLOAD" in text:
+            try:
+                _fmt, _rf, zb, _mf = _load_pypy_zip(str(p))
+                with zipfile.ZipFile(io.BytesIO(zb)) as zf:
+                    for info in zf.infolist():
+                        if info.is_dir() or info.filename == NATIVE_MANIFEST_NAME:
+                            continue
+                        if info.filename.endswith(".py"):
+                            py_map[info.filename] = zf.read(info.filename).decode("utf-8-sig", errors="replace")
+                        elif info.filename.lower().endswith(".png"):
+                            png_map[info.filename] = zf.read(info.filename)
+            except Exception:
+                pass
+        return py_map, png_map
+
+    _fmt, _rf, zb, _mf = _load_pypy_zip(str(p))
+    with zipfile.ZipFile(io.BytesIO(zb)) as zf:
+        for info in zf.infolist():
+            if info.is_dir() or info.filename == NATIVE_MANIFEST_NAME:
+                continue
+            if info.filename.endswith(".py"):
+                py_map[info.filename] = zf.read(info.filename).decode("utf-8-sig", errors="replace")
+            elif info.filename.lower().endswith(".png"):
+                png_map[info.filename] = zf.read(info.filename)
+    return py_map, png_map
+
+
+def check_watermarks(
+    target_path: str,
+    *,
+    ref_path: str | None = None,
+    pubkey_b64: str | None = None,
+    key_path: str | None = None,
+) -> dict:
+    """Проверяет файл, папку или .pypy по всем 3 слоям вотермарок (Zero-Width, PNG LSB, AST)."""
+    key_info = _load_private_key(key_path) if key_path else None
+    py_map, png_map = _collect_target_for_wm_check(target_path)
+
+    zw_hits: list[dict] = []
+    for rel, text in sorted(py_map.items()):
+        for hit in _extract_zw_watermarks(
+            text, expected_pubkey_b64=pubkey_b64, key_info=key_info
+        ):
+            zw_hits.append({"file": rel, **hit})
+
+    png_hits: list[dict] = []
+    for rel, data in sorted(png_map.items()):
+        hit = _extract_png_lsb_watermark(
+            data, expected_pubkey_b64=pubkey_b64, key_info=key_info
+        )
+        if hit:
+            png_hits.append({"file": rel, **hit})
+
+    ast_cmp = None
+    if ref_path:
+        rp = Path(ref_path).expanduser().resolve()
+        if not rp.exists():
+            raise BuildError(f"Эталон --ref не найден: {rp}")
+        if rp.is_file() and rp.suffix.lower() == ".json":
+            ref_fp = json.loads(rp.read_text(encoding="utf-8"))
+            if not isinstance(ref_fp, dict) or ref_fp.get("format") != FP_FORMAT:
+                raise BuildError(f"Файл {rp} не является отпечатком {FP_FORMAT}")
+        else:
+            ref_py, _ = _collect_target_for_wm_check(str(rp))
+            ref_fp = compute_ast_fingerprint(ref_py)
+        sus_fp = compute_ast_fingerprint(py_map)
+        ast_cmp = compare_ast_fingerprints(ref_fp, sus_fp)
+
+    return {
+        "target": str(Path(target_path).expanduser().resolve()),
+        "zw_hits": zw_hits,
+        "png_hits": png_hits,
+        "ast_comparison": ast_cmp,
+        "scanned_py": len(py_map),
+        "scanned_png": len(png_map),
+    }
+
+
 def _make_native_manifest(
     entry: Path,
     class_name: str,
@@ -1613,6 +2662,12 @@ def build(
     revoke_url: str | None = None,
     optimize_assets: bool = False,
     version_from_git: bool = False,
+    protect: bool = False,
+    obfuscate: bool = True,
+    lock_ids: list[int] | str | None = None,
+    watermark: bool = False,
+    wm_author: str | None = None,
+    fp_out: str | None = None,
 ):
     """Собирает .pypy. fmt: native (zip) или wrapper (self-extracting Python)."""
     if fmt not in {"native", "wrapper"}:
@@ -1621,6 +2676,13 @@ def build(
         raise BuildError(
             "Флаги подписи (--sign-key, --expires-in, --expires-at, --revoke-url) "
             "поддерживаются только для формата --format native."
+        )
+    parsed_lock_ids = _parse_lock_ids(lock_ids)
+    if parsed_lock_ids and not protect:
+        protect = True
+    if protect and fmt != "native":
+        raise BuildError(
+            "Защита кода (--protect / --lock-ids) поддерживается только для --format native."
         )
     if (expires_in or expires_at or revoke_url) and not sign_key:
         raise BuildError(
@@ -1714,7 +2776,41 @@ def build(
     if optimize_assets:
         files, optimized_saved, opt_warns = _optimize_assets_in_place(files)
         warnings.extend(opt_warns)
+
+    loaded_sign_key = _load_private_key(sign_key) if sign_key else None
+    watermark_info = None
+    fp_written_path: Path | None = None
+    if watermark:
+        eff_wm_author = (wm_author or "").strip()
+        if not eff_wm_author and loaded_sign_key:
+            eff_wm_author = loaded_sign_key["owner"]
+        if not eff_wm_author:
+            for ml in meta_lines:
+                if "meta developer:" in ml.lower():
+                    eff_wm_author = ml.split(":", 1)[1].strip()
+                    break
+        eff_wm_author = eff_wm_author or "@developer"
+        files, watermark_info, wm_warns = _apply_watermarks(
+            files,
+            author=eff_wm_author,
+            class_name=selected_class,
+            sign_key_info=loaded_sign_key,
+        )
+        warnings.extend(wm_warns)
+        fp_target = (
+            Path(fp_out).expanduser().resolve()
+            if fp_out
+            else output_path.with_suffix(".fp.json")
+        )
+        fp_target.parent.mkdir(parents=True, exist_ok=True)
+        fp_target.write_text(
+            json.dumps(watermark_info["fingerprint"], ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        fp_written_path = fp_target
+
     signature_info = None
+    protection_info = None
 
     if fmt == "native":
         if NATIVE_MANIFEST_NAME in files:
@@ -1732,8 +2828,25 @@ def build(
             version,
             update_url=resolved_update_url,
         )
+        if protect:
+            files, prot_meta = _protect_module_files(
+                files,
+                class_name=selected_class,
+                entry_name=entry_path.name,
+                obfuscate=obfuscate,
+                lock_ids=parsed_lock_ids,
+                sign_key_info=loaded_sign_key,
+            )
+            manifest["protected"] = prot_meta
+            protection_info = {
+                "obfuscated": bool(obfuscate),
+                "lock_mode": prot_meta["lock_mode"],
+                "lock_count": len(parsed_lock_ids),
+                "protected_count": prot_meta["protected_count"],
+                "owner_unlock": bool(loaded_sign_key),
+            }
         if sign_key:
-            key_info = _load_private_key(sign_key)
+            key_info = loaded_sign_key
             signed_dt = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
             signed_at_str = _format_iso_utc(signed_dt)
             resolved_exp = _resolve_expiry(
@@ -1838,6 +2951,9 @@ def build(
         "metadata": meta_lines,
         "update_url": resolved_update_url,
         "signature": signature_info,
+        "protection": protection_info,
+        "watermark": watermark_info,
+        "fingerprint_path": fp_written_path,
         "optimized_saved_bytes": optimized_saved,
         "version": version,
         "zip_bytes": zip_bytes,
@@ -2089,6 +3205,7 @@ def inspect_archive(archive_path: str) -> dict:
     return {
         "format": fmt,
         "manifest": manifest,
+        "protected": manifest.get("protected") if isinstance(manifest.get("protected"), dict) else None,
         "signature": sig_result,
         "sha256": digest,
         "archive_size": len(raw_file),
@@ -2132,6 +3249,7 @@ def unpack_archive(
     out_dir: str | None = None,
     force: bool = False,
     include_manifest: bool = False,
+    key_path: str | None = None,
 ) -> dict:
     """Безопасно распаковывает native или wrapper .pypy обратно в папку исходников."""
     fmt, _raw_file, zip_bytes, manifest = _load_pypy_zip(archive_path)
@@ -2158,9 +3276,28 @@ def unpack_archive(
     extracted: list[str] = []
     total = 0
 
+    prot_meta = manifest.get("protected") if isinstance(manifest.get("protected"), dict) else None
+    inner_zip_bytes: bytes | None = None
+    if prot_meta:
+        owner_ki = _load_private_key(key_path) if key_path else None
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+            pname = str(prot_meta.get("payload") or PROTECTED_PAYLOAD_NAME)
+            if pname not in archive.namelist():
+                raise BuildError(f"В защищённом архиве отсутствует {pname}")
+            container = archive.read(pname)
+        inner_zip_bytes = _decrypt_protected_container(
+            container,
+            prot_meta,
+            owner_key_info=owner_ki,
+            class_name=str(manifest.get("class") or ""),
+            entry_name=str(manifest.get("entry") or "main.py"),
+        )
+
     try:
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
             for info in archive.infolist():
+                if prot_meta and info.filename == str(prot_meta.get("payload") or PROTECTED_PAYLOAD_NAME):
+                    continue
                 if info.is_dir():
                     continue
                 name = info.filename
@@ -2182,6 +3319,23 @@ def unpack_archive(
                 with archive.open(info, "r") as source, open(dest, "wb") as output:
                     total += _copy_limited(source, output, budget, name)
                 extracted.append(name)
+        if inner_zip_bytes is not None:
+            with zipfile.ZipFile(io.BytesIO(inner_zip_bytes)) as inner_arc:
+                for info in inner_arc.infolist():
+                    if info.is_dir():
+                        continue
+                    name = info.filename
+                    parts = PurePosixPath(name).parts
+                    if not parts or ".." in parts or "\\" in name or name.startswith(("/", "\\")):
+                        raise BuildError(f"Опасный путь в защищённом контейнере: {name!r}")
+                    dest = target.joinpath(*parts)
+                    if not dest.resolve().is_relative_to(target.resolve()):
+                        raise BuildError(f"Путь выходит за пределы папки: {name!r}")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    budget = min(MAX_FILE_UNPACKED, MAX_TOTAL_UNPACKED - total)
+                    with inner_arc.open(info, "r") as source, open(dest, "wb") as output:
+                        total += _copy_limited(source, output, budget, name)
+                    extracted.append(name)
     except Exception:
         shutil.rmtree(target, ignore_errors=True)
         raise
@@ -2313,6 +3467,37 @@ class {class_name}(ExtraMixin, loader.Module):
 
 
 
+
+def _extract_class_docstring(tree: ast.Module, class_name: str) -> str:
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            doc = ast.get_docstring(node) or ""
+            cleaned = " ".join(doc.split())
+            return cleaned[:220]
+    return ""
+
+
+def _extract_meta_banner(meta_lines: list[str]) -> str | None:
+    for line in meta_lines:
+        match = META_BANNER_RE.match(line.strip())
+        if match:
+            try:
+                return _validate_http_url(match.group(1))
+            except BuildError:
+                return None
+    return None
+
+
+def _github_raw_prefix(repo_url: str | None, branch: str = "main") -> str | None:
+    if not repo_url:
+        return None
+    parsed = urllib.parse.urlsplit(repo_url)
+    segs = [s for s in parsed.path.split("/") if s]
+    if parsed.netloc.lower() in {"github.com", "www.github.com"} and len(segs) >= 2:
+        return f"https://raw.githubusercontent.com/{segs[0]}/{segs[1]}/{branch}"
+    return None
+
+
 def _normalize_repo_url(repo_url: str | None) -> str | None:
     if not repo_url:
         return None
@@ -2433,6 +3618,14 @@ def build_repo(
     revoke_url: str | None = None,
     optimize_assets: bool = False,
     version_from_git: bool = False,
+    description: str | None = None,
+    banner: str | None = None,
+    tags: list[str] | None = None,
+    protect: bool = False,
+    obfuscate: bool = True,
+    lock_ids: list[int] | str | None = None,
+    watermark: bool = False,
+    wm_author: str | None = None,
     include_sources: bool = True,
     write_readme: bool = True,
     zip_out: str | None = None,
@@ -2473,6 +3666,10 @@ def build_repo(
     native_out = target_dir / f"{mod_class}.pypy"
     wrapper_out = target_dir / f"{mod_class}.py"
 
+    is_protected = bool(protect or _parse_lock_ids(lock_ids))
+    if is_protected:
+        include_sources = False
+
     native_info = build(
         str(source_path),
         entry=entry,
@@ -2486,16 +3683,25 @@ def build_repo(
         revoke_url=revoke_url,
         optimize_assets=optimize_assets,
         version_from_git=version_from_git,
+        protect=is_protected,
+        obfuscate=obfuscate,
+        lock_ids=lock_ids,
+        watermark=watermark,
+        wm_author=wm_author,
     )
-    wrapper_info = build(
-        str(source_path),
-        entry=entry,
-        out=str(wrapper_out),
-        class_name=mod_class,
-        fmt="wrapper",
-        optimize_assets=optimize_assets,
-        version_from_git=version_from_git,
-    )
+    wrapper_info = None
+    if not is_protected:
+        wrapper_info = build(
+            str(source_path),
+            entry=entry,
+            out=str(wrapper_out),
+            class_name=mod_class,
+            fmt="wrapper",
+            optimize_assets=optimize_assets,
+            version_from_git=version_from_git,
+            watermark=watermark,
+            wm_author=wm_author,
+        )
 
     # Обновляем или создаём pypy.json (поддерживает несколько модулей в одном репо)
     manifest_path = target_dir / REPO_MANIFEST_NAME
@@ -2519,12 +3725,48 @@ def build_repo(
             break
 
     native_sha = hashlib.sha256(native_out.read_bytes()).hexdigest()
-    wrapper_sha = hashlib.sha256(wrapper_out.read_bytes()).hexdigest()
+    wrapper_sha = (
+        hashlib.sha256(wrapper_out.read_bytes()).hexdigest()
+        if wrapper_info is not None and wrapper_out.is_file()
+        else None
+    )
+    resolved_desc = (description or "").strip() or _extract_class_docstring(tree, mod_class)
+    if is_protected:
+        src_cmds, _ = _audit_python_source(entry_p.name, _read_text(entry_p))
+        cmd_list = list(src_cmds)[:12]
+    else:
+        inspected_native = inspect_archive(str(native_out))
+        cmd_list = list(inspected_native.get("commands") or [])[:12]
+
+    resolved_banner: str | None = None
+    if banner:
+        resolved_banner = _validate_http_url(banner)
+    else:
+        resolved_banner = _extract_meta_banner(native_info["metadata"])
+        if not resolved_banner and include_sources and source_path.is_dir():
+            raw_pref = _github_raw_prefix(norm_repo_url)
+            if raw_pref:
+                for cand in (
+                    "assets/banner.png",
+                    "assets/banner.jpg",
+                    "assets/banner.webp",
+                    "assets/icon.png",
+                ):
+                    if (source_path / cand).is_file():
+                        resolved_banner = f"{raw_pref}/{source_path.name}/{cand}"
+                        break
+
+    clean_tags = [t.strip() for t in (tags or []) if t.strip()][:8]
     mod_entry: dict = {
         "native": native_out.name,
-        "wrapper": wrapper_out.name,
+        "wrapper": wrapper_out.name if wrapper_info is not None else None,
+        "protected": is_protected,
         "version": repr(native_info["version"]) if native_info["version"] is not None else None,
         "developer": dev_str,
+        "description": resolved_desc,
+        "commands": cmd_list,
+        "tags": clean_tags,
+        "banner": resolved_banner,
         "sha256_native": native_sha,
         "sha256_wrapper": wrapper_sha,
         "updated_at": _format_iso_utc(),
@@ -2590,7 +3832,7 @@ def build_repo(
         "class_name": mod_class,
         "out_dir": target_dir,
         "native": native_out,
-        "wrapper": wrapper_out,
+        "wrapper": wrapper_out if wrapper_info is not None else None,
         "manifest": manifest_path,
         "index": index_path,
         "readme": readme_path if readme_path.is_file() else None,
@@ -2621,7 +3863,8 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
             "  pypy_build.py revoke --key <key.pypykey> [--revoke-key FILE | --revoke-id ID] [-o revocations.json]\n"
             "  pypy_build.py verify-revocations <revocations.json> [--pubkey B64 | --key FILE]\n"
             "  pypy_build.py inspect <file.pypy>\n"
-            "  pypy_build.py unpack <file.pypy> [-o DIR] [--force]"
+            "  pypy_build.py check-wm <target> [--ref ORIG_OR_FP] [--pubkey B64 | --key FILE]\n"
+            "  pypy_build.py unpack <file.pypy> [-o DIR] [--key FILE] [--force]"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -2684,6 +3927,33 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
         help="Подставить версию из последнего git-тега (например v1.2.3 -> (1, 2, 3))",
     )
     parser.add_argument(
+        "--protect",
+        action="store_true",
+        help="Закрытый .pypy: AST-обфускация + шифрование + RAM-only загрузка (только native)",
+    )
+    parser.add_argument(
+        "--no-obfuscate",
+        action="store_true",
+        help="При --protect отключить AST-обфускацию (оставить только шифрование и RAM-загрузку)",
+    )
+    parser.add_argument(
+        "--lock-ids",
+        help="Привязать защищённый .pypy к Telegram ID через запятую (например 123456,789012)",
+    )
+    parser.add_argument(
+        "--watermark",
+        action="store_true",
+        help="Вшить 3-слойную невидимую вотермарку (Zero-Width + PNG LSB + AST .fp.json)",
+    )
+    parser.add_argument(
+        "--wm-author",
+        help="Автор для невидимой вотермарки (по умолчанию из --sign-key или # meta developer)",
+    )
+    parser.add_argument(
+        "--fp-out",
+        help="Куда сохранить AST-отпечаток .fp.json (по умолчанию рядом с выходным файлом)",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"pypy_build {TOOL_VERSION}",
@@ -2730,6 +4000,12 @@ def _run_build(argv: list[str]) -> int:
         revoke_url=eff_rev_url,
         optimize_assets=eff_opt,
         version_from_git=args.version_from_git,
+        protect=args.protect,
+        obfuscate=not args.no_obfuscate,
+        lock_ids=args.lock_ids,
+        watermark=args.watermark,
+        wm_author=args.wm_author,
+        fp_out=args.fp_out,
     )
     print(f"Модуль:   {info['class_name']}")
     print(f"Формат:   {info['format']}")
@@ -2742,6 +4018,18 @@ def _run_build(argv: list[str]) -> int:
         print(f"Update:   {info['update_url']}")
     if info.get("optimized_saved_bytes"):
         print(f"Ассеты:   сэкономлено {_human_size(info['optimized_saved_bytes'])}")
+    if info.get("protection"):
+        pr = info["protection"]
+        lk = f", lock_ids={pr['lock_count']}" if pr["lock_mode"] == "tg_id" else ""
+        ob = "AST+RAM" if pr["obfuscated"] else "RAM"
+        print(f"Защита:   {ob} ({pr['protected_count']} .py зашифровано{lk})")
+    if info.get("watermark"):
+        wm = info["watermark"]
+        fp_p = info.get("fingerprint_path")
+        print(
+            f"Вотермарк: ZW={wm['zw_files']} ф., PNG-LSB={wm['png_files']} ф., "
+            f"отпечаток={fp_p.name if fp_p else '—'}"
+        )
     if info["signature"]:
         sig = info["signature"]
         extra = ""
@@ -3040,6 +4328,11 @@ def _run_inspect(argv: list[str]) -> int:
         print(f"Update:    {m['update_url']}")
     if info["has_libs"]:
         print("Библиотеки: встроенная папка libs/")
+    if info.get("protected"):
+        pr = info["protected"]
+        lk = f", привязка к {len(pr.get('locked_keys') or [])} ID" if pr.get("lock_mode") == "tg_id" else ""
+        ob = "AST + RAM-шифрование" if pr.get("obfuscated") else "RAM-шифрование"
+        print(f"Защита:    🔒 {ob} ({pr.get('protected_count', '?')} .py скрыто{lk})")
 
     if sig["status"] == "valid":
         print(f"Подпись:   OK — Ed25519 ({sig['owner']}, key_id={sig['key_id']})")
@@ -3111,12 +4404,16 @@ def _run_unpack(argv: list[str]) -> int:
         action="store_true",
         help="Также извлечь _pypy_manifest.json (по умолчанию пропускается)",
     )
+    parser.add_argument(
+        "-k", "--key", help="Приватный ключ разработчика (.pypykey) для расшифровки --protect"
+    )
     args = parser.parse_args(argv)
     info = unpack_archive(
         args.archive,
         out_dir=args.out,
         force=args.force,
         include_manifest=args.include_manifest,
+        key_path=args.key,
     )
     print(f"Формат:    {info['format']}")
     print(f"Модуль:    {info['manifest'].get('class')}")
@@ -3147,6 +4444,14 @@ def _run_repo(argv: list[str]) -> int:
     parser.add_argument("--revoke-url", help="URL списка отзыва ключей")
     parser.add_argument("--optimize-assets", action="store_true", default=None, help="Сжать картинки в assets/")
     parser.add_argument("--version-from-git", action="store_true", help="Версия из git-тега")
+    parser.add_argument("--description", help="Краткое описание модуля для витрины PypyHub")
+    parser.add_argument("--banner", help="HTTPS URL баннера для карточки модуля на витрине")
+    parser.add_argument("--tags", help="Теги через запятую (например: game,ui,glass)")
+    parser.add_argument("--protect", action="store_true", help="Собрать закрытый защищённый .pypy (без копирования исходников)")
+    parser.add_argument("--no-obfuscate", action="store_true", help="Отключить AST-обфускацию при --protect")
+    parser.add_argument("--lock-ids", help="Привязать защищённый .pypy к Telegram ID (через запятую)")
+    parser.add_argument("--watermark", action="store_true", help="Вшить 3-слойную невидимую вотермарку")
+    parser.add_argument("--wm-author", help="Автор для невидимой вотермарки")
     parser.add_argument("--no-sources", action="store_true", help="Не копировать папку исходников в репо")
     parser.add_argument("--no-readme", action="store_true", help="Не создавать README.md")
     parser.add_argument("--zip", dest="zip_out", help="Дополнительно упаковать репо в ZIP-архив")
@@ -3172,6 +4477,14 @@ def _run_repo(argv: list[str]) -> int:
         revoke_url=eff_rev,
         optimize_assets=eff_opt,
         version_from_git=args.version_from_git,
+        description=args.description,
+        banner=args.banner,
+        tags=[t.strip() for t in (args.tags or "").split(",") if t.strip()],
+        protect=args.protect,
+        obfuscate=not args.no_obfuscate,
+        lock_ids=args.lock_ids,
+        watermark=args.watermark,
+        wm_author=args.wm_author,
         include_sources=not args.no_sources,
         write_readme=not args.no_readme,
         zip_out=args.zip_out,
@@ -3179,7 +4492,10 @@ def _run_repo(argv: list[str]) -> int:
     print(f"Модуль:     {res['class_name']}")
     print(f"Репозиторий:{res['out_dir']}")
     print(f"Нативный:   {res['native'].name} ({_human_size(res['native'].stat().st_size)})")
-    print(f"Wrapper:    {res['wrapper'].name} ({_human_size(res['wrapper'].stat().st_size)})")
+    if res["wrapper"] is not None:
+        print(f"Wrapper:    {res['wrapper'].name} ({_human_size(res['wrapper'].stat().st_size)})")
+    else:
+        print("Wrapper:    пропущен (--protect: исходники закрыты)")
     print(f"Манифест:   {res['manifest'].name} + {res['index'].name}")
     if res["zip"]:
         print(f"ZIP-архив:  {res['zip']} ({_human_size(res['zip'].stat().st_size)})")
@@ -3189,6 +4505,72 @@ def _run_repo(argv: list[str]) -> int:
     print(f"                   .pypydlm {repo_u}")
     print(f"  Стоковый Heroku: .addrepo {repo_u}  &&  .dlm {res['class_name']}")
     return 0
+
+
+
+
+def _run_check_wm(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="pypy_build.py check-wm",
+        description="Проверяет файл, папку или .pypy на скрытые вотермарки (Zero-Width, PNG LSB, AST-отпечаток).",
+    )
+    parser.add_argument("target", help="Подозрительный файл (.py, .png, .pypy) или папка")
+    parser.add_argument("--ref", help="Эталон (.fp.json, папка оригинала или оригинальный .pypy) для AST-сравнения")
+    parser.add_argument("--pubkey", help="Публичный ключ разработчика (base64) для проверки Ed25519")
+    parser.add_argument("-k", "--key", help="Файл ключа (.pypykey) для проверки Ed25519")
+    args = parser.parse_args(argv)
+
+    res = check_watermarks(
+        args.target, ref_path=args.ref, pubkey_b64=args.pubkey, key_path=args.key
+    )
+    print(f"Цель:       {res['target']}")
+    print(f"Проверено:  {res['scanned_py']} .py, {res['scanned_png']} .png")
+
+    def _fmt_ver(v):
+        if v is True:
+            return "ПОДТВЕРЖДЕНА"
+        if v is False:
+            return "НЕ СОВПАДАЕТ"
+        return "не проверялась (укажи --pubkey/--key)"
+
+    if res["zw_hits"]:
+        print(f"\n[Слой 1] Zero-Width Unicode вотермарки ({len(res['zw_hits'])}):")
+        for h in res["zw_hits"]:
+            print(
+                f"  • {h['file']}: автор={h['author']}, модуль={h['module']}, "
+                f"дата={h['date']}, Ed25519={_fmt_ver(h['verified'])}"
+            )
+    else:
+        print("\n[Слой 1] Zero-Width Unicode вотермарки: не найдены")
+
+    if res["png_hits"]:
+        print(f"\n[Слой 2] PNG LSB стеганография ({len(res['png_hits'])}):")
+        for h in res["png_hits"]:
+            print(
+                f"  • {h['file']}: автор={h['author']}, модуль={h['module']}, "
+                f"дата={h['date']}, Ed25519={_fmt_ver(h['verified'])}"
+            )
+    else:
+        print("\n[Слой 2] PNG LSB стеганография: не найдена")
+
+    if res["ast_comparison"] is not None:
+        ac = res["ast_comparison"]
+        pct = ac["similarity"] * 100.0
+        print(
+            f"\n[Слой 3] AST-структурное совпадение: {pct:.1f}% "
+            f"({ac['matched_shingles']}/{ac['total_ref']} 5-грамм)"
+        )
+        if ac["matched_functions"]:
+            print("  Совпавшие функции (без учёта имён переменных):")
+            for rfn, sfn, sc in ac["matched_functions"][:8]:
+                print(f"    - {rfn}  <->  {sfn}  ({sc * 100:.0f}%)")
+
+    found_any = bool(
+        res["zw_hits"]
+        or res["png_hits"]
+        or (res["ast_comparison"] and res["ast_comparison"]["similarity"] >= 0.5)
+    )
+    return 0 if found_any else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3216,6 +4598,8 @@ def main(argv: list[str] | None = None) -> int:
                 return _run_verify_revocations(rest)
             if cmd == "inspect":
                 return _run_inspect(rest)
+            if cmd == "check-wm":
+                return _run_check_wm(rest)
             if cmd == "unpack":
                 return _run_unpack(rest)
         return _run_build(raw_argv)

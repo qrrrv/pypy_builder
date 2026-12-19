@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="assets/banner.png" alt="pypy_builder v0.6.0" width="100%">
+  <img src="assets/banner.png" alt="pypy_builder v0.7.0" width="100%">
 </p>
 
 <p align="center">
   <a href="https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml"><img src="https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
-  <img src="https://img.shields.io/badge/version-0.6.0-blue" alt="version 0.6.0">
-  <img src="https://img.shields.io/badge/PypyLoader-1.4.0-purple" alt="PypyLoader 1.4.0">
+  <img src="https://img.shields.io/badge/version-0.7.0-blue" alt="version 0.7.0">
+  <img src="https://img.shields.io/badge/PypyLoader-1.5.0-purple" alt="PypyLoader 1.5.0">
   <img src="https://img.shields.io/badge/Heroku-2.2.0%2B-orange" alt="Heroku 2.2.0+">
   <img src="https://img.shields.io/badge/Ed25519-RFC%208032-emerald" alt="Ed25519">
   <img src="https://img.shields.io/badge/License-MIT-green" alt="License MIT">
@@ -29,10 +29,12 @@
 > [!WARNING]
 > **Безопасность.** PypyLoader перехватывает `.lm` и `.dlm`, то есть видит каждый модуль, который вы ставите. Перед установкой прочитайте `PypyLoader.py` и устанавливайте только доверенный код.
 
-## Команды в Telegram (PypyLoader v1.4.0)
+## Команды в Telegram (PypyLoader v1.5.0)
 
 | Команда | Алиас | Что делает |
 |---|---|---|
+| `.pypypanel` | `.pyp` | Интерактивная Rich-панель **PypyHub** (модули, витрина, лог, настройки, установка по URL) |
+| `.pypyhub [add\|del url]` | `.pyhub` | Открыть **Витрину** GitHub-репозиториев или добавить/убрать источник |
 | `.lm` | — | Установить `.py`, `wrapper` или нативный `.pypy` из файла/реплая (с anti-OOM до скачивания) |
 | `.dlm <url\|имя>` | — | Установить `.py`/`.pypy` по прямой ссылке или ссылке на GitHub-репозиторий (короткие имена `.addrepo` передаёт штатному `LoaderMod.dlmod`) |
 | `.pypydlm <url...>` | `.pydl` | Установить `.pypy`/`.py` по ссылке на GitHub-репо (`pypy.json`/`full.txt`/Releases/Contents), `blob/`, или списком из `.txt` |
@@ -45,7 +47,8 @@
 | `.pypyrm <имя> [--purge]` | — | Полностью выгрузить и удалить модуль (с `--purge` — и его `_pypy_data/`) |
 | `.pypytrust [...]` | — | Доверенные и отозванные ключи Ed25519, `revoke-url`, `sync`, `strict on/off` |
 | `.pypynotify [on\|off\|check\|часы]` | — | Тихие уведомления об обновах в Избранное (без автоустановки, выключены по умолчанию) |
-| `.pypybuild <путь> [--install] [--optimize]` | — | Собрать `.pypy` прямо из Telegram через `pypy_build.py` |
+| `.pypybuild <путь> [--install] [--optimize] [--protect] [--watermark]` | — | Собрать `.pypy` прямо из Telegram через `pypy_build.py` |
+| `.pypywm [файл\|url]` | — | Проверить `.py`/`.pypy`/`.png` на скрытые вотермарки (Zero-Width и PNG LSB) |
 | `.pypylog [N]` | — | Журнал последних 20 событий |
 | `.pypystatus` / `.pypyclean [all]` | — | Активные пакеты (с метками `✅`, `⛔revoked`, `⌛expired`, `pin`, `update`, `rollback`) и очистка |
 
@@ -101,10 +104,10 @@ my_module/
   python3 pypy_build.py config set owner @author
   python3 pypy_build.py config show
   ```
-* **Команды `pypy_build.py` (v0.6.0):**
+* **Команды `pypy_build.py` (v0.7.0):**
   ```bash
-  python3 pypy_build.py <source> [-o OUT] [--format native|wrapper] [--sign-key KEY] [--expires-in 90d | --expires-at YYYY-MM-DD] [--revoke-url URL] [--update-url URL] [--optimize-assets] [--version-from-git]
-  python3 pypy_build.py repo <source> [-o DIR] [--repo-url https://github.com/user/repo] [--zip repo.zip] [--sign-key KEY]
+  python3 pypy_build.py <source> [-o OUT] [--format native|wrapper] [--sign-key KEY] [--protect] [--lock-ids ID1,ID2] [--watermark] [--expires-in 90d] [--revoke-url URL] [--update-url URL] [--optimize-assets] [--version-from-git]
+  python3 pypy_build.py repo <source> [-o DIR] [--repo-url https://github.com/user/repo] [--tags ui,game] [--banner URL] [--zip repo.zip] [--sign-key KEY]
   python3 pypy_build.py init [Name] [-d DIR] [--developer @author] [--libs] [-i]
   python3 pypy_build.py config [show|set <k> <v>|unset <k>|path]
   python3 pypy_build.py keygen [-o pypy_dev.pypykey] [--owner @author]
@@ -113,8 +116,39 @@ my_module/
   python3 pypy_build.py revoke -k <key.pypykey> [--revoke-key FILE | --revoke-id ID] [-o revocations.json] [--append]
   python3 pypy_build.py verify-revocations <revocations.json> [--pubkey B64 | --key FILE]
   python3 pypy_build.py inspect <file.pypy>
-  python3 pypy_build.py unpack <file.pypy> [-o DIR] [--force]
+  python3 pypy_build.py check-wm <target> [--ref ORIG_OR_FP] [--pubkey B64 | --key FILE]
+  python3 pypy_build.py unpack <file.pypy> [-o DIR] [--key FILE] [--force]
   ```
+
+
+## Защита кода (`--protect`) и невидимые вотермарки (`--watermark`)
+
+### Закрытые `.pypy` (RAM-only + AST + `--lock-ids`)
+
+```bash
+# Собрать закрытый .pypy с AST-обфускацией, шифрованием и подписью владельца
+python3 pypy_build.py my_module -o dist/MyMod.pypy --sign-key dev.pypykey --protect
+
+# Дополнительно привязать сборку к конкретным Telegram ID
+python3 pypy_build.py my_module -o dist/MyMod.pypy --sign-key dev.pypykey --lock-ids 123456,789012
+
+# Расшифровать обратно (доступно только владельцу с .pypykey)
+python3 pypy_build.py unpack dist/MyMod.pypy -k dev.pypykey -o unpacked_src
+```
+
+В защищённом режиме на диске в `loaded_modules/_pypy/` не создаётся ни одного `.py`-файла: контейнер `_pypy_protected.bin` расшифровывается в оперативной памяти через `MetaPathFinder`, а `.pypycat` / `.pypygrep` и обычный `unpack` блокируются.
+
+### Невидимые 3-слойные вотермарки для открытых модулей
+
+```bash
+# Вшить Zero-Width (в код) + PNG LSB (в assets/*.png) + сохранить AST-отпечаток .fp.json
+python3 pypy_build.py my_module -o dist/MyMod.pypy --sign-key dev.pypykey --watermark
+
+# Проверить подозрительный файл/папку/.pypy/.png
+python3 pypy_build.py check-wm suspect.py --ref dist/MyMod.fp.json --key dev.pypykey
+```
+
+В Telegram можно быстро проверить файл или ссылку командой `.pypywm` (обычный `.pypyinfo` вотермарки не показывает).
 
 ## Лимиты безопасности
 
@@ -139,8 +173,8 @@ PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 /data/data/com.termux/files/usr/bin/py
 
 ## Файлы
 
-* `pypy_build.py` (v0.6.0) — CLI SDK;
-* `PypyLoader.py` (v1.4.0) и `PypyLoader.wrapper.pypy` — модуль-установщик для Heroku;
+* `pypy_build.py` (v0.7.0) — CLI SDK;
+* `PypyLoader.py` (v1.5.0) и `PypyLoader.wrapper.pypy` — модуль-установщик для Heroku;
 * `assets/` — баннер, логотип, схема архитектуры и схема проверки безопасности;
 * `example/` и `dist/` — демо-модуль с `banner.png`, `icon.png`, `demo.png` и `CHANGELOG.md`;
 * `tests/` — офлайн и интеграционные проверки;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Полные офлайн-тесты PypyBuilder v0.6.0 и PypyLoader v1.4.0 (Heroku НЕ нужен).
+"""Полные офлайн-тесты PypyBuilder v0.7.0 и PypyLoader v1.5.0 (Heroku НЕ нужен).
 
 Запуск:
   PYTHONDONTWRITEBYTECODE=1 python3 tests/test_limits.py
@@ -68,6 +68,7 @@ loader_stub = types.ModuleType("heroku.loader")
 loader_stub.Module = _Module
 loader_stub.tds = _tds
 loader_stub.command = _command
+loader_stub.callback_handler = lambda **_kw: (lambda f: f)
 loader_stub.LOADED_MODULES_DIR = str(LOADED)
 utils_stub = types.ModuleType("heroku.utils")
 utils_stub.answer = _answer
@@ -866,6 +867,396 @@ def test_repo_builder_and_github_repo_dlm():
     ok("pypy_build repo + умная установка по ссылке на GitHub-репо (.dlm / .pypydlm / #Mod / /tree/)")
 
 
+
+
+def test_rich_panel_and_showcase():
+    """Проверка Rich-панели PypyHub (.pypypanel / .pypyhub) и витринных метаданных pypy.json."""
+    # 1. Сборка репо v0.7.0 с витринными метаданными (description, commands, banner, tags)
+    showcase_dir = TMP / "showcase_repo"
+    pypy_build.main([
+        "repo",
+        str(BUILDER_DIR / "example"),
+        "-o", str(showcase_dir),
+        "--repo-url", "https://github.com/qrrrv/PypyShowcaseDemo",
+        "--tags", "demo,ui,glass",
+    ])
+    pj = json.loads((showcase_dir / "pypy.json").read_text(encoding="utf-8"))
+    ent = pj["modules"]["PypyDemo"]
+    assert "Демо многофайлового модуля" in ent["description"], ent
+    assert "pypydemo" in ent["commands"] and "pypyextra" in ent["commands"], ent
+    assert ent["tags"] == ["demo", "ui", "glass"], ent
+    assert ent["banner"].endswith("/example/assets/banner.png"), ent["banner"]
+
+    demo_pypy = (showcase_dir / "PypyDemo.pypy").read_bytes()
+    routes = {
+        "/raw/qrrrv/PypyShowcaseDemo/main/pypy.json": (showcase_dir / "pypy.json").read_bytes(),
+        "/raw/qrrrv/PypyShowcaseDemo/main/PypyDemo.pypy": demo_pypy,
+        "/raw/qrrrv/LegacyRepo/main/full.txt": b"PypyDemo\n",
+        "/raw/qrrrv/LegacyRepo/main/PypyDemo.pypy": demo_pypy,
+    }
+
+    class MockShowcaseHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def _serve(self, send_body: bool):
+            path = self.path.split("?", 1)[0]
+            if path in routes:
+                data = routes[path]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(data)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_HEAD(self):
+            self._serve(send_body=False)
+
+        def do_GET(self):
+            self._serve(send_body=True)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockShowcaseHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    old_raw = PL.GITHUB_RAW_BASE
+    old_api = PL.GITHUB_API_BASE
+    PL.GITHUB_RAW_BASE = f"http://127.0.0.1:{port}/raw"
+    PL.GITHUB_API_BASE = f"http://127.0.0.1:{port}/api"
+
+    try:
+        async def _run_ui():
+            _reset_loaded()
+            edits: list[str] = []
+            toasts: list[str] = []
+            loaded_docs: list[str] = []
+            unloaded: list[str] = []
+            deleted_forms: list[bool] = []
+
+            class FakeForm:
+                async def edit(self, rich_message=""):
+                    edits.append(str(rich_message))
+
+                async def unload(self):
+                    pass
+
+                async def delete(self):
+                    deleted_forms.append(True)
+
+            class FakeInline:
+                async def form(self, text, message, reply_markup=None, rich_message="", ttl=0, silent=True):
+                    edits.append(str(rich_message))
+                    return FakeForm()
+
+            class FakeCall:
+                def __init__(self, data: str):
+                    self.data = data
+
+                async def answer(self, text=None):
+                    if text is not None:
+                        toasts.append(str(text))
+
+            async def load_module(doc, message, save_fs=True):
+                loaded_docs.append(doc)
+                cls_hits = PL._CLASS_REF_RE.findall(doc)
+                cname = cls_hits[0] if cls_hits else "PypyDemo"
+                (LOADED / f"{cname}_1.py").write_text(doc, encoding="utf-8")
+
+            async def unload_module(cls_name):
+                unloaded.append(cls_name)
+
+            core = types.SimpleNamespace(
+                strings={"provide_module": "p", "loading_module_via_file": "l", "bad_unicode": "b"},
+                load_module=load_module,
+                unload_module=unload_module,
+                _check_pass=lambda m: asyncio.sleep(0, result=False),
+            )
+            inst = PL.PypyLoader()
+            inst.mods = {"LoaderMod": core}
+            inst.inline = FakeInline()
+
+            # Настраиваем витрину на наши 2 mock-репо (pypy.json + legacy full.txt)
+            st = PL._load_state()
+            st["catalog_repos"] = [
+                "https://github.com/qrrrv/PypyShowcaseDemo",
+                "https://github.com/qrrrv/LegacyRepo",
+            ]
+            PL._save_state(st)
+
+            # 1. Открываем Витрину (.pypyhub) -> оба репо подхватились!
+            await inst.pypyhub(Msg(has_file=False))
+            assert "Витрина модулей PypyHub" in edits[-1]
+            assert "PypyDemo" in edits[-1] and "qrrrv/PypyShowcaseDemo" in edits[-1]
+            assert "qrrrv/LegacyRepo" in edits[-1]
+
+            # 2. Открываем карточку модуля на Витрине -> есть баннер, описание, команды, теги!
+            cid = PL._short_id("https://github.com/qrrrv/PypyShowcaseDemo::PypyDemo")
+            await inst.pypy_panel_callback(FakeCall(f"pypyui_c_{cid}"))
+            card_html = edits[-1]
+            assert "<blockquote><img src=" in card_html
+            assert "Демо многофайлового модуля" in card_html
+            assert ".pypydemo" in card_html and "#glass" in card_html
+
+            # 3. Проверка AST прямо в карточке до установки (🔎 Проверить)
+            await inst.pypy_panel_callback(FakeCall(f"pypyui_ca_{cid}"))
+            assert "AST-чек" in edits[-1] and "Явных опасных вызовов не найдено" in edits[-1]
+
+            # 4. Установка в 1 тап из Витрины (⬇️ Установить)
+            await inst.pypy_panel_callback(FakeCall(f"pypyui_ci_{cid}"))
+            assert len(loaded_docs) == 1 and "PypyDemo = getattr" in loaded_docs[0]
+            assert "Уже установлен" in edits[-1]
+
+            # 5. Переходим на вкладку Модули -> видим PypyDemo -> открываем детальную карточку
+            await inst.pypy_panel_callback(FakeCall("pypyui_tab_modules"))
+            assert "PypyDemo" in edits[-1]
+            mid = PL._short_id("PypyDemo")
+            await inst.pypy_panel_callback(FakeCall(f"pypyui_m_{mid}"))
+            assert "DATA_DIR:" in edits[-1] and "Заморозить" in edits[-1]
+
+            # 6. Замораживаем (pin) -> проверяем переключение
+            await inst.pypy_panel_callback(FakeCall(f"pypyui_mpin_{mid}"))
+            assert "Да 📌" in edits[-1] and "Разморозить" in edits[-1]
+
+            # 7. Настройки -> переключаем баннеры, эмодзи, strict
+            await inst.pypy_panel_callback(FakeCall("pypyui_tab_settings"))
+            assert "Настройки и безопасность" in edits[-1]
+            await inst.pypy_panel_callback(FakeCall("pypyui_t_banners"))
+            await inst.pypy_panel_callback(FakeCall("pypyui_t_emoji"))
+            await inst.pypy_panel_callback(FakeCall("pypyui_t_strict"))
+            st2 = PL._load_state()
+            assert st2["ui_show_banners"] is False
+            assert st2["ui_use_tg_emoji"] is False
+            assert st2["strict_signatures"] is True
+            # Выключаем strict обратно
+            await inst.pypy_panel_callback(FakeCall("pypyui_t_strict"))
+
+            # 8. Журнал событий и Источники витрины
+            await inst.pypy_panel_callback(FakeCall("pypyui_tab_log"))
+            assert "Журнал событий" in edits[-1] and "install" in edits[-1]
+            await inst.pypy_panel_callback(FakeCall("pypyui_tab_repos"))
+            assert "Источники витрины (2)" in edits[-1]
+            rid = PL._short_id("https://github.com/qrrrv/LegacyRepo")
+            await inst.pypy_panel_callback(FakeCall(f"pypyui_rdel_{rid}"))
+            assert "Источники витрины (1)" in edits[-1]
+
+            # 9. Удаляем модуль из карточки (подтверждение -> удаление с DATA)
+            await inst.pypy_panel_callback(FakeCall(f"pypyui_maskrm_{mid}"))
+            assert "Удалить + DATA" in edits[-1]
+            await inst.pypy_panel_callback(FakeCall(f"pypyui_mpurge_{mid}"))
+            assert "PypyDemo" in unloaded and not (LOADED / "PypyDemo_1.py").exists()
+
+            # 10. Закрываем панель
+            await inst.pypy_panel_callback(FakeCall("pypyui_close"))
+            assert deleted_forms == [True]
+
+        asyncio.run(_run_ui())
+    finally:
+        PL.GITHUB_RAW_BASE = old_raw
+        PL.GITHUB_API_BASE = old_api
+        srv.shutdown()
+        srv.server_close()
+
+    ok("Rich-панель PypyHub + Витрина (.pypypanel / .pypyhub / AST / 1-tap install / pin / settings / purge)")
+
+
+
+
+def test_protected_ram_loading_and_lock_ids():
+    """Проверка закрытых .pypy (--protect: AST + RAM-only + --lock-ids + блокировка .pypycat/unpack)."""
+    dev_key = TMP / "prot_dev.pypykey"
+    kinfo = pypy_build.generate_keypair(out=str(dev_key), owner="@JavaScript_XD")
+
+    prot_p = TMP / "PypyDemoProt.pypy"
+    info = pypy_build.build(
+        str(BUILDER_DIR / "example"),
+        out=str(prot_p),
+        sign_key=str(dev_key),
+        protect=True,
+    )
+    assert info["protection"]["obfuscated"] is True
+    assert info["protection"]["lock_mode"] == "open"
+    assert info["protection"]["protected_count"] >= 4
+
+    with zipfile.ZipFile(prot_p) as zf:
+        names = zf.namelist()
+        assert PL.PROTECTED_PAYLOAD_NAME in names
+        assert not any(n.endswith(".py") for n in names), names
+        assert "assets/demo.png" in names
+
+    assert pypy_build.verify_archive(str(prot_p), key_path=str(dev_key))["status"] == "valid"
+
+    try:
+        pypy_build.unpack_archive(str(prot_p), out_dir=str(TMP / "unp_fail"))
+    except pypy_build.BuildError as exc:
+        assert "защищён" in str(exc)
+    else:
+        raise AssertionError("unpack защищённого архива прошёл без ключа!")
+
+    unp = pypy_build.unpack_archive(str(prot_p), out_dir=str(TMP / "unp_ok"), key_path=str(dev_key))
+    assert "main.py" in unp["files"] and "extra.py" in unp["files"]
+    obf_main = (TMP / "unp_ok" / "main.py").read_text(encoding="utf-8")
+    assert "_pypy_s(" in obf_main and "Демо многофайлового модуля" in obf_main
+
+    _reset_loaded()
+    raw_prot = prot_p.read_bytes()
+    man = PL._parse_manifest(raw_prot)
+    pkg = PL._package_name(man["class"], "112233445566")
+    pkg_dir = PL._extract_native(raw_prot, man, pkg, "112233445566")
+    assert not list(pkg_dir.rglob("*.py")), "на диске не должно быть .py файлов!"
+    assert (pkg_dir / "assets" / "demo.png").is_file()
+    assert (pkg_dir / PL.PROTECTED_PAYLOAD_NAME).is_file()
+
+    shim = PL._render_shim(man, pkg)
+    ns = types.ModuleType("heroku.modules.__prot_demo_test")
+    ns.__package__ = "heroku.modules"
+    exec(compile(shim, "<prot_shim>", "exec"), ns.__dict__)
+    cls = ns.PypyDemo
+    assert cls.strings["name"] == "PypyDemo"
+    assert hasattr(cls, "pypydemo") and hasattr(cls, "pypyextra")
+    main_mod = sys.modules[cls.__module__]
+    assert (Path(main_mod.__file__).parent / "assets" / "demo.png").is_file()
+    assert cls.pypy_data_dir == LOADED / "_pypy_data" / "PypyDemo"
+
+    locked_p = TMP / "PypyDemoLocked.pypy"
+    pypy_build.build(
+        str(BUILDER_DIR / "example"),
+        out=str(locked_p),
+        sign_key=str(dev_key),
+        lock_ids="777001,777002",
+    )
+    raw_locked = locked_p.read_bytes()
+    man_l = PL._parse_manifest(raw_locked)
+    assert man_l["protected"]["lock_mode"] == "tg_id"
+    assert "777001" not in json.dumps(man_l["protected"])
+
+    async def _check_lock_and_cat():
+        _reset_loaded()
+        loaded_docs = []
+
+        async def load_module(doc, message, save_fs=True):
+            loaded_docs.append(doc)
+            ns_l = types.ModuleType(f"heroku.modules.__locked_{len(loaded_docs)}")
+            ns_l.__package__ = "heroku.modules"
+            exec(compile(doc, "<locked_shim>", "exec"), ns_l.__dict__)
+            (LOADED / "PypyDemo_777001.py").write_text(doc, encoding="utf-8")
+
+        core = types.SimpleNamespace(
+            strings={"provide_module": "p", "loading_module_via_file": "l", "bad_unicode": "b"},
+            load_module=load_module,
+            _check_pass=lambda m: asyncio.sleep(0, result=False),
+        )
+        inst = PL.PypyLoader()
+        inst.mods = {"LoaderMod": core}
+
+        inst.client = types.SimpleNamespace(tg_id=999999)
+        ANSWERS.clear()
+        await inst.lm(Msg(raw_locked))
+        assert len(loaded_docs) == 0 and any("не в списке доступа" in a for a in ANSWERS), ANSWERS
+
+        inst.client = types.SimpleNamespace(tg_id=777001)
+        ANSWERS.clear()
+        await inst.lm(Msg(raw_locked))
+        assert len(loaded_docs) == 1
+
+        ANSWERS.clear()
+        await inst.pypycat(Msg(args_raw="PypyDemo main.py", has_file=False))
+        assert any("защищён" in a for a in ANSWERS), ANSWERS
+
+        ANSWERS.clear()
+        await inst.pypycat(Msg(args_raw="main.py", has_file=False, reply=Msg(raw_locked)))
+        assert any("защищён" in a for a in ANSWERS), ANSWERS
+
+        ANSWERS.clear()
+        await inst.pypyinfo(Msg(raw_locked))
+        assert any("Защита: 🔒" in a and "привязка к <b>2</b> ID" in a for a in ANSWERS), ANSWERS
+
+    asyncio.run(_check_lock_and_cat())
+    ok("защита кода (--protect): AST-обфускация, RAM-only без .py на диске, --lock-ids, блок .pypycat/unpack")
+
+
+def test_invisible_three_layer_watermarks():
+    """Проверка 3-слойных невидимых вотермарок (Zero-Width + PNG LSB + AST-отпечаток) и .pypywm."""
+    dev_key = TMP / "wm_dev.pypykey"
+    kinfo = pypy_build.generate_keypair(out=str(dev_key), owner="@JavaScript_XD")
+
+    wm_out = TMP / "PypyDemoWM.pypy"
+    fp_out = TMP / "PypyDemoWM.fp.json"
+    info = pypy_build.build(
+        str(BUILDER_DIR / "example"),
+        out=str(wm_out),
+        sign_key=str(dev_key),
+        watermark=True,
+        fp_out=str(fp_out),
+    )
+    assert info["watermark"]["zw_files"] >= 2
+    assert info["watermark"]["png_files"] == 3
+    assert fp_out.is_file()
+
+    with zipfile.ZipFile(wm_out) as zf:
+        wm_main_txt = zf.read("main.py").decode("utf-8")
+        assert '"name": "PypyDemo"' in wm_main_txt
+
+    inst = PL.PypyLoader()
+    ANSWERS.clear()
+    asyncio.run(inst.pypyinfo(Msg(wm_out.read_bytes())))
+    assert not any("вотермарк" in a.lower() or "PYWM1" in a for a in ANSWERS), ANSWERS
+
+    rep = pypy_build.check_watermarks(str(wm_out), ref_path=str(fp_out), pubkey_b64=kinfo["public_key"])
+    assert len(rep["zw_hits"]) >= 2 and all(h["verified"] is True for h in rep["zw_hits"])
+    assert len(rep["png_hits"]) == 3 and all(h["verified"] is True for h in rep["png_hits"])
+    assert rep["ast_comparison"]["similarity"] >= 0.99
+
+    with zipfile.ZipFile(wm_out) as zf:
+        stolen_png = TMP / "stolen_banner.png"
+        stolen_png.write_bytes(zf.read("assets/banner.png"))
+
+    rep_png = pypy_build.check_watermarks(str(stolen_png), pubkey_b64=kinfo["public_key"])
+    assert len(rep_png["png_hits"]) == 1 and rep_png["png_hits"][0]["author"] == "@JavaScript_XD"
+    assert rep_png["png_hits"][0]["verified"] is True
+
+    cleaned_code = (
+        "from pathlib import Path\n"
+        "from .. import loader, utils\n"
+        "from .other import Mix\n"
+        "from .other2 import helper_fn\n"
+        "PICS = Path(__file__).parent / 'img'\n"
+        "@loader.tds\n"
+        "class StolenMod(Mix, loader.Module):\n"
+        "    strings = {'name': 'StolenMod', 'hello': 'Hi {x}'}\n"
+        "    @loader.command()\n"
+        "    async def stolen_cmd(self, msg):\n"
+        "        user_arg = utils.get_args_raw(msg).strip() or 'all'\n"
+        "        out_txt = helper_fn(self.strings['hello'], user_arg)\n"
+        "        await msg.respond(out_txt, file=str(PICS / 'x.png'))\n"
+    )
+    stolen_py = TMP / "stolen.py"
+    stolen_py.write_text(cleaned_code, encoding="utf-8")
+    rep_stolen = pypy_build.check_watermarks(str(stolen_py), ref_path=str(fp_out))
+    assert not rep_stolen["zw_hits"]
+    assert rep_stolen["ast_comparison"]["similarity"] >= 0.50, rep_stolen["ast_comparison"]
+    assert any("pypydemo" in rfn and "stolen_cmd" in sfn for rfn, sfn, _ in rep_stolen["ast_comparison"]["matched_functions"])
+
+    assert pypy_build.main(["check-wm", str(wm_out), "--pubkey", kinfo["public_key"], "--ref", str(fp_out)]) == 0
+
+    async def _check_tg_wm():
+        st = PL._load_state()
+        st["trusted_keys"][kinfo["key_id"]] = {
+            "owner": "@JavaScript_XD",
+            "public_key": kinfo["public_key"],
+            "key_id": kinfo["key_id"],
+        }
+        PL._save_state(st)
+        ANSWERS.clear()
+        await inst.pypywm(Msg(wm_out.read_bytes()))
+        assert any("Zero-Width Unicode" in a and "PNG LSB" in a and "✅ Ed25519" in a for a in ANSWERS), ANSWERS
+
+    asyncio.run(_check_tg_wm())
+    ok("невидимые вотермарки (3 слоя: Zero-Width + PNG LSB + AST после переименования) + .pypywm")
+
+
 def main():
     try:
         test_limits_and_security()
@@ -875,6 +1266,9 @@ def main():
         test_builder_qol()
         asyncio.run(test_full_loader_workflow())
         test_repo_builder_and_github_repo_dlm()
+        test_rich_panel_and_showcase()
+        test_protected_ram_loading_and_lock_ids()
+        test_invisible_three_layer_watermarks()
         print(f"\nOK: {len(PASSED)} групп проверок")
     finally:
         shutil.rmtree(TMP, ignore_errors=True)

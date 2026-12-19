@@ -1,13 +1,14 @@
 # meta developer: @JavaScript_XD
 # scope: heroku_min 2.2.0
 
-"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.4.0 / PypyBuilder v0.6.0).
+"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.5.0 / PypyBuilder v0.7.0).
 
 Модуль-расширение загрузчика. Перехватывает .lm и .dlm, обучая их ставить
 настоящие zip-архивы .pypy (с исходниками, ассетами и libs/) из файлов, прямых URL
 и обычных ссылок на GitHub-репозитории (https://github.com/user/repo).
 
-Возможности v1.4.0:
+Возможности v1.5.0:
+  • интерактивная Rich Message панель и Витрина модулей PypyHub (.pypypanel / .pyp / .pypyhub / .pyhub):
   • постоянная папка данных loaded_modules/_pypy_data/<ClassName>/
     (доступна как `from . import DATA_DIR, ASSETS_DIR` и `self.pypy_data_dir`);
   • автоподключение папки libs/ внутри архива в sys.path;
@@ -30,9 +31,14 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
+import contextlib
+from html import escape as _html_escape
 import datetime
 import difflib
 import hashlib
+import hmac
+import struct
+import zlib
 import io
 import json
 import keyword
@@ -71,6 +77,15 @@ SIG_DOMAIN_V2 = "heroku-pypy-sig-v2"
 REVOKE_FORMAT = "heroku-pypy-revocations"
 REVOKE_FORMAT_VERSION = 1
 REVOKE_DOMAIN = "heroku-pypy-revoke-v1"
+PROTECTED_PAYLOAD_NAME = "_pypy_protected.bin"
+PROTECTED_MAGIC = b"PYPYPROT1\x00"
+PROTECTED_VERSION = 1
+WM_PREFIX = "PYWM1"
+WM_SIG_DOMAIN = "pypy-wm-v1"
+WM_PNG_MAGIC = b"PYWM1\x00"
+ZW_ALPHABET = ("\u200b", "\u200c", "\u200d", "\u2060")
+ZW_START = "\u2060\u200b\u200d\u200c\u2060"
+ZW_END = "\u2060\u200c\u200d\u200b\u2060"
 
 # --- Лимиты безопасности (держи в синхроне с pypy_build.py) -----------------
 MAX_ARCHIVE_BYTES = 20 * 1024 * 1024  # сам .pypy-файл
@@ -86,6 +101,37 @@ REPO_INDEX_NAME = "full.txt"
 GITHUB_RAW_BASE = "https://raw.githubusercontent.com"
 GITHUB_API_BASE = "https://api.github.com"
 IGNORED_REPO_PY = {"setup.py", "conftest.py", "pypy_build.py", "__init__.py"}
+
+# --- Константы Rich-панели и Витрины PypyHub (v1.5.0) -----------------------
+PANEL_TITLE = "PypyHub"
+PANEL_AUTHOR = "@JavaScript_XD"
+PANEL_CHANNEL = "https://t.me/plugin_XD"
+PANEL_DEFAULT_BANNER = (
+    "https://raw.githubusercontent.com/qrrrv/pypy_builder/main/assets/banner.png"
+)
+DEFAULT_CATALOG_REPOS: tuple[str, ...] = (
+    "https://github.com/qrrrv/MOGGBattle",
+    "https://github.com/qrrrv/pypy_builder",
+)
+CATALOG_CACHE_TTL = 600  # сек: кэш метаданных витрины
+PANEL_PAGE_SIZE = 5
+PANEL_FORM_LIFETIME = 24 * 60 * 60
+PANEL_SETTLE_DELAY = 0.25
+PANEL_HIDDEN_BTN = "\u00ad"
+PANEL_QUERY_INSTALL = "pypyinstall"
+PANEL_QUERY_REPO = "pypyrepo"
+
+# Проверенные кастомные иконки (работают у инлайн-ботов без Telegram Premium)
+PANEL_TG_EMOJI_MAP: dict[str, tuple[str, str]] = {
+    "close": ("5778527486270770928", "❌"),
+    "settings": ("5870982283724328568", "⚙️"),
+    "history": ("5776213190387961618", "🕓"),
+    "trash": ("6021413766669801212", "🗑"),
+    "info": ("5258503720928288433", "ℹ️"),
+    "link": ("6021344879689341042", "⛓️"),
+    "tg": ("5296432770392791386", "✈️"),
+}
+
 MAX_TEXT_VIEW_BYTES = 256 * 1024  # .pypycat / .pypygrep / CHANGELOG
 MAX_BANNER_BYTES = 5 * 1024 * 1024  # локальный баннер в .pypyinfo
 MAX_BATCH_URLS = 20  # максимум URL за один вызов .pypydlm
@@ -134,7 +180,7 @@ _META_UPDATE_URL_RE = re.compile(
 )
 _URL_FIND_RE = re.compile(r"https?://[^\s<>\"']+")
 
-__version__ = (1, 4, 0)
+__version__ = (1, 5, 0)
 
 
 class ArchiveRejected(ValueError):
@@ -309,6 +355,8 @@ def _canonical_signing_payload(
         "metadata": manifest_raw.get("metadata") or [],
         "update_url": manifest_raw.get("update_url"),
     }
+    if manifest_raw.get("protected") is not None:
+        signed_manifest["protected"] = manifest_raw["protected"]
     if use_v2 or signed_at is not None or expires_at is not None or revoke_url is not None:
         payload = {
             "domain": SIG_DOMAIN_V2,
@@ -1118,6 +1166,10 @@ def _load_state() -> dict:
         "notify_interval_hours": 24,
         "notify_last_check": 0,
         "notify_seen_hashes": {},
+        "catalog_repos": list(DEFAULT_CATALOG_REPOS),
+        "catalog_cache": {},
+        "ui_use_tg_emoji": True,
+        "ui_show_banners": True,
     }
     if not path.is_file():
         return default
@@ -1127,6 +1179,14 @@ def _load_state() -> dict:
         return default
     if not isinstance(data, dict):
         return default
+    if "catalog_repos" in data and isinstance(data["catalog_repos"], list):
+        cat_repos = [
+            str(u).strip()
+            for u in data["catalog_repos"]
+            if isinstance(u, str) and u.strip()
+        ]
+    else:
+        cat_repos = list(DEFAULT_CATALOG_REPOS)
     return {
         "modules": data.get("modules") if isinstance(data.get("modules"), dict) else {},
         "trusted_keys": data.get("trusted_keys") if isinstance(data.get("trusted_keys"), dict) else {},
@@ -1148,6 +1208,14 @@ def _load_state() -> dict:
             if isinstance(data.get("notify_seen_hashes"), dict)
             else {}
         ),
+        "catalog_repos": cat_repos,
+        "catalog_cache": (
+            data.get("catalog_cache")
+            if isinstance(data.get("catalog_cache"), dict)
+            else {}
+        ),
+        "ui_use_tg_emoji": bool(data.get("ui_use_tg_emoji", True)),
+        "ui_show_banners": bool(data.get("ui_show_banners", True)),
     }
 
 
@@ -1243,6 +1311,7 @@ def _record_installed_module(
         "version_repr": manifest.get("version_repr"),
         "metadata": list(manifest.get("metadata") or []),
         "update_url": effective_url,
+        "protected": manifest.get("protected"),
         "pinned": pinned,
         "signature_status": sig_result.get("status", "unsigned"),
         "signature_owner": sig_result.get("owner"),
@@ -1345,8 +1414,31 @@ def _parse_manifest(raw: bytes) -> dict:
         or keyword.iskeyword(entry[:-3])
     ):
         raise ValueError("неверное имя входного файла в манифесте")
-    if entry not in names:
-        raise ValueError(f"в архиве нет входного файла {entry}")
+    prot_raw = manifest.get("protected")
+    prot_meta: dict | None = None
+    if prot_raw is not None:
+        if not isinstance(prot_raw, dict):
+            raise ValueError("некорректный блок protected в манифесте")
+        if prot_raw.get("version") != PROTECTED_VERSION:
+            raise ValueError(
+                f"неподдерживаемая версия защиты (protected.version={prot_raw.get('version')}) — обнови PypyLoader"
+            )
+        p_name = prot_raw.get("payload")
+        if not isinstance(p_name, str) or p_name != PROTECTED_PAYLOAD_NAME:
+            raise ValueError("неверное имя защищённого контейнера в манифесте")
+        if p_name not in names:
+            raise ValueError(f"в защищённом архиве нет контейнера {p_name}")
+        lock_mode = prot_raw.get("lock_mode")
+        if lock_mode not in {"open", "tg_id"}:
+            raise ValueError("неверный lock_mode в protected")
+        if lock_mode == "open" and not isinstance(prot_raw.get("key_blob"), str):
+            raise ValueError("отсутствует key_blob в protected")
+        if lock_mode == "tg_id" and not isinstance(prot_raw.get("locked_keys"), list):
+            raise ValueError("отсутствует locked_keys в protected")
+        prot_meta = prot_raw
+    else:
+        if entry not in names:
+            raise ValueError(f"в архиве нет входного файла {entry}")
 
     class_name = manifest.get("class")
     if (
@@ -1381,8 +1473,160 @@ def _parse_manifest(raw: bytes) -> dict:
         "builder": builder_info,
         "update_url": update_url,
         "signature": signature if isinstance(signature, dict) else None,
+        "protected": prot_meta,
         "_raw": manifest,
     }
+
+
+
+
+def _check_protected_tg_id(prot_meta: dict | None, tg_id: int | None) -> None:
+    """Проверяет, разрешён ли текущий Telegram ID для установки --lock-ids архива."""
+    if not isinstance(prot_meta, dict) or prot_meta.get("lock_mode") != "tg_id":
+        return
+    if tg_id is None:
+        raise ArchiveRejected(
+            "модуль привязан к конкретным Telegram ID (--lock-ids), но ID аккаунта не определён"
+        )
+    try:
+        salt = base64.b64decode(str(prot_meta.get("salt") or ""), validate=True)
+    except Exception as exc:
+        raise ArchiveRejected(f"повреждён salt в protected: {exc}") from exc
+    id_hash = hashlib.sha256(salt + str(int(tg_id)).encode("ascii")).hexdigest()[:16]
+    for item in prot_meta.get("locked_keys") or []:
+        if not isinstance(item, dict) or item.get("id_hash") != id_hash:
+            continue
+        try:
+            wrapped = base64.b64decode(str(item.get("wrapped") or ""), validate=True)
+            wrap_key = hashlib.pbkdf2_hmac(
+                "sha256", f"pypy-tgid:{int(tg_id)}".encode("ascii"), salt, 20000, dklen=32
+            )
+            if len(wrapped) != 32:
+                continue
+            cand = bytes(a ^ b for a, b in zip(wrapped, wrap_key))
+            expected_mac = hmac.new(wrap_key, cand, hashlib.sha256).hexdigest()[:16]
+            if hmac.compare_digest(expected_mac, str(item.get("mac") or "")):
+                return
+        except Exception:
+            continue
+    raise ArchiveRejected(
+        f"модуль привязан к другим Telegram ID (ваш ID {int(tg_id)} не в списке доступа)"
+    )
+
+
+def _parse_wm_payload_loader(blob: bytes, trusted_keys: dict) -> dict | None:
+    if len(blob) < 6:
+        return None
+    comp, crc_raw = blob[:-4], blob[-4:]
+    if struct.unpack(">I", crc_raw)[0] != (zlib.crc32(comp) & 0xFFFFFFFF):
+        return None
+    try:
+        token = zlib.decompress(comp).decode("utf-8")
+    except Exception:
+        return None
+    parts = token.split("|")
+    if len(parts) != 6 or parts[0] != WM_PREFIX:
+        return None
+    _p, author, mod_name, date_str, kid, sig_or_hash = parts
+    msg = f"{WM_SIG_DOMAIN}|{author}|{mod_name}|{date_str}|{kid}".encode("utf-8")
+    verified: bool | None = None
+    trusted_owner: str | None = None
+    if kid:
+        t_rec = trusted_keys.get(kid) if isinstance(trusted_keys, dict) else None
+        if isinstance(t_rec, dict) and isinstance(t_rec.get("public_key"), str):
+            try:
+                pub_bytes, _cp, _k = _decode_ed25519_pubkey(t_rec["public_key"])
+                sig_bytes = base64.b64decode(sig_or_hash, validate=True)
+                verified = _ed25519_verify(pub_bytes, msg, sig_bytes)
+                if verified:
+                    trusted_owner = str(t_rec.get("owner") or author)
+            except Exception:
+                verified = False
+    else:
+        verified = hashlib.sha256(msg).hexdigest()[:16] == sig_or_hash
+    return {
+        "author": author,
+        "trusted_owner": trusted_owner,
+        "module": mod_name,
+        "date": date_str,
+        "key_id": kid or None,
+        "signed": bool(kid),
+        "verified": verified,
+    }
+
+
+_ZW_TO_BITS = {ch: idx for idx, ch in enumerate(ZW_ALPHABET)}
+_ZW_FRAME_RE = re.compile(
+    re.escape(ZW_START) + r"([\u200b\u200c\u200d\u2060]+)" + re.escape(ZW_END)
+)
+
+
+def _scan_zw_watermarks(text: str, trusted_keys: dict) -> list[dict]:
+    hits: list[dict] = []
+    seen: set[tuple] = set()
+    for m in _ZW_FRAME_RE.finditer(text):
+        body = m.group(1)
+        if len(body) % 4 != 0:
+            continue
+        buf = bytearray()
+        for i in range(0, len(body), 4):
+            buf.append(
+                (_ZW_TO_BITS[body[i]] << 6)
+                | (_ZW_TO_BITS[body[i + 1]] << 4)
+                | (_ZW_TO_BITS[body[i + 2]] << 2)
+                | _ZW_TO_BITS[body[i + 3]]
+            )
+        parsed = _parse_wm_payload_loader(bytes(buf), trusted_keys)
+        if parsed:
+            k = (parsed["author"], parsed["module"], parsed["date"], parsed["key_id"])
+            if k not in seen:
+                seen.add(k)
+                hits.append(parsed)
+    return hits
+
+
+def _scan_png_lsb_watermark(png_bytes: bytes, trusted_keys: dict) -> dict | None:
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            img.load()
+            work = img.convert("RGB")
+            header_bits = (len(WM_PNG_MAGIC) + 2) * 8
+            raw_bits: list[int] = []
+            needed_bits: int | None = None
+            for r, g, b in work.getdata():
+                raw_bits.append(r & 1)
+                raw_bits.append(g & 1)
+                raw_bits.append(b & 1)
+                if needed_bits is None and len(raw_bits) >= header_bits:
+                    hdr = bytearray()
+                    for i in range(0, header_bits, 8):
+                        v = 0
+                        for j in range(8):
+                            v = (v << 1) | raw_bits[i + j]
+                        hdr.append(v)
+                    if bytes(hdr[: len(WM_PNG_MAGIC)]) != WM_PNG_MAGIC:
+                        return None
+                    plen = struct.unpack(">H", bytes(hdr[len(WM_PNG_MAGIC) :]))[0]
+                    if plen < 6 or plen > 4096:
+                        return None
+                    needed_bits = header_bits + plen * 8
+                if needed_bits is not None and len(raw_bits) >= needed_bits:
+                    break
+            if needed_bits is None or len(raw_bits) < needed_bits:
+                return None
+            payload = bytearray()
+            for i in range(header_bits, needed_bits, 8):
+                v = 0
+                for j in range(8):
+                    v = (v << 1) | raw_bits[i + j]
+                payload.append(v)
+            return _parse_wm_payload_loader(bytes(payload), trusted_keys)
+    except Exception:
+        return None
 
 
 def _lookup_revoked(
@@ -1936,6 +2180,7 @@ def _inspect_archive(raw: bytes) -> dict:
 
     return {
         "manifest": manifest,
+        "protected": manifest.get("protected"),
         "signature": sig_result,
         "sha256": digest,
         "archive_size": len(raw),
@@ -1950,15 +2195,22 @@ def _inspect_archive(raw: bytes) -> dict:
 
 # --- Распаковка, shim и сборка мусора ---------------------------------------
 def _marker_matches(
-    marker: pathlib.Path, digest: str, target: pathlib.Path, entry: str
+    marker: pathlib.Path,
+    digest: str,
+    target: pathlib.Path,
+    entry: str,
+    *,
+    is_protected: bool = False,
 ) -> bool:
     try:
         if not marker.is_file():
             return False
-        if not (target / entry).is_file() or not (target / "__init__.py").is_file():
-            return False
         data = json.loads(marker.read_text(encoding="utf-8"))
-        return isinstance(data, dict) and data.get("sha256") == digest
+        if not isinstance(data, dict) or data.get("sha256") != digest:
+            return False
+        if is_protected or data.get("protected"):
+            return (target / PROTECTED_PAYLOAD_NAME).is_file()
+        return (target / entry).is_file() and (target / "__init__.py").is_file()
     except (OSError, ValueError, json.JSONDecodeError):
         return False
 
@@ -1970,8 +2222,10 @@ def _extract_native(
     target = base / package
     marker = target / MARKER_NAME
     entry = manifest["entry"]
+    prot_meta = manifest.get("protected") if isinstance(manifest.get("protected"), dict) else None
+    is_prot = prot_meta is not None
 
-    if _marker_matches(marker, digest, target, entry):
+    if _marker_matches(marker, digest, target, entry, is_protected=is_prot):
         return target
 
     base.mkdir(parents=True, exist_ok=True)
@@ -2007,10 +2261,14 @@ def _extract_native(
                 with archive.open(info, "r") as source, open(dest, "wb") as output:
                     total += _copy_limited(source, output, budget, name)
 
-        if not (target / entry).is_file():
-            raise ValueError(f"после распаковки нет {entry}")
-        if not (target / "__init__.py").is_file():
-            (target / "__init__.py").write_bytes(b"")
+        if is_prot:
+            if not (target / PROTECTED_PAYLOAD_NAME).is_file():
+                raise ValueError(f"после распаковки нет {PROTECTED_PAYLOAD_NAME}")
+        else:
+            if not (target / entry).is_file():
+                raise ValueError(f"после распаковки нет {entry}")
+            if not (target / "__init__.py").is_file():
+                (target / "__init__.py").write_bytes(b"")
 
         marker.write_text(
             json.dumps(
@@ -2021,6 +2279,8 @@ def _extract_native(
                     "entry": entry,
                     "version_repr": manifest.get("version_repr"),
                     "update_url": manifest.get("update_url"),
+                    "protected": is_prot,
+                    "lock_mode": prot_meta.get("lock_mode") if prot_meta else None,
                 },
                 ensure_ascii=False,
             ),
@@ -2034,7 +2294,187 @@ def _extract_native(
     return target
 
 
+def _render_protected_shim(manifest: dict, package: str, prot_meta: dict) -> str:
+    """Генерирует RAM-only shim: расшифровывает _pypy_protected.bin только в памяти через MetaPathFinder."""
+    meta = "\n".join(manifest["metadata"])
+    if meta:
+        meta += "\n"
+    version_repr = manifest.get("version_repr")
+    version_line = f"__version__ = {version_repr}\n" if version_repr else ""
+    class_name = manifest["class"]
+    entry_stem = manifest["entry"][:-3]
+    runtime_prot = {
+        "lock_mode": prot_meta.get("lock_mode"),
+        "key_blob": prot_meta.get("key_blob"),
+        "locked_keys": prot_meta.get("locked_keys"),
+    }
+
+    return (
+        "# This file is generated by PypyLoader (protected RAM-only). Do not edit it manually.\n"
+        + meta
+        + version_line
+        + "import base64 as _pypy_b64\n"
+        + "import hashlib as _pypy_hl\n"
+        + "import hmac as _pypy_hmac\n"
+        + "import importlib as _pypy_importlib\n"
+        + "import importlib.abc as _pypy_iabc\n"
+        + "import importlib.machinery as _pypy_imach\n"
+        + "import io as _pypy_io\n"
+        + "import os as _pypy_os\n"
+        + "import pathlib as _pypy_pathlib\n"
+        + "import re as _pypy_re\n"
+        + "import sys as _pypy_sys\n"
+        + "import zipfile as _pypy_zf\n"
+        + "import heroku as _pypy_heroku\n"
+        + "from .. import loader as _pypy_loader\n"
+        + f"_PYPY_PACKAGE = {package!r}\n"
+        + f"_PYPY_ENTRY = {entry_stem!r}\n"
+        + f"_PYPY_CLASS = {class_name!r}\n"
+        + f"_PYPY_PROT = {runtime_prot!r}\n"
+        + '_PYPY_BASE = _pypy_pathlib.Path(_pypy_loader.LOADED_MODULES_DIR) / "_pypy"\n'
+        + "_PYPY_PKG_DIR = _PYPY_BASE / _PYPY_PACKAGE\n"
+        + '_PYPY_DATA_DIR = _pypy_pathlib.Path(_pypy_loader.LOADED_MODULES_DIR) / "_pypy_data" / _PYPY_CLASS\n'
+        + "_PYPY_DATA_DIR.mkdir(parents=True, exist_ok=True)\n"
+        + '_PYPY_LIBS_DIR = _PYPY_PKG_DIR / "libs"\n'
+        + "if _PYPY_LIBS_DIR.is_dir():\n"
+        + "    _pypy_libs_str = str(_PYPY_LIBS_DIR)\n"
+        + "    if _pypy_libs_str not in _pypy_sys.path:\n"
+        + "        _pypy_sys.path.append(_pypy_libs_str)\n"
+        + "\n"
+        + "def _pypy_detect_tg_id():\n"
+        + '    tid = getattr(_pypy_loader, "_PYPY_ACTIVE_TG_ID", None)\n'
+        + "    if isinstance(tid, int) and tid > 0:\n"
+        + "        return tid\n"
+        + '    env_t = _pypy_os.environ.get("PYPY_TG_ID", "").strip()\n'
+        + "    if env_t.isdigit():\n"
+        + "        return int(env_t)\n"
+        + '    m = _pypy_re.search(r"_(\\d+)\\.py$", str(globals().get("__file__", "")))\n'
+        + "    if m:\n"
+        + "        return int(m.group(1))\n"
+        + "    return None\n"
+        + "\n"
+        + "def _pypy_load_ram_codes():\n"
+        + '    raw = (_PYPY_PKG_DIR / "_pypy_protected.bin").read_bytes()\n'
+        + '    magic = b"PYPYPROT1\\x00"\n'
+        + "    if not raw.startswith(magic) or len(raw) <= len(magic) + 80:\n"
+        + '        raise RuntimeError("Повреждён _pypy_protected.bin")\n'
+        + "    p = len(magic)\n"
+        + "    salt, nonce, tag, ct = raw[p:p+32], raw[p+32:p+48], raw[p+48:p+80], raw[p+80:]\n"
+        + "    mk = None\n"
+        + '    if _PYPY_PROT.get("lock_mode") == "tg_id":\n'
+        + "        uid = _pypy_detect_tg_id()\n"
+        + "        if uid is None:\n"
+        + '            raise PermissionError("Модуль привязан к Telegram ID")\n'
+        + '        ih = _pypy_hl.sha256(salt + str(uid).encode("ascii")).hexdigest()[:16]\n'
+        + '        for ent in (_PYPY_PROT.get("locked_keys") or []):\n'
+        + '            if ent.get("id_hash") != ih:\n'
+        + "                continue\n"
+        + '            wk = _pypy_hl.pbkdf2_hmac("sha256", f"pypy-tgid:{uid}".encode("ascii"), salt, 20000, dklen=32)\n'
+        + '            wr = _pypy_b64.b64decode(ent["wrapped"])\n'
+        + "            cand = bytes(a ^ b for a, b in zip(wr, wk))\n"
+        + '            if _pypy_hmac.compare_digest(_pypy_hmac.new(wk, cand, _pypy_hl.sha256).hexdigest()[:16], str(ent.get("mac") or "")):\n'
+        + "                mk = cand\n"
+        + "                break\n"
+        + "        if mk is None:\n"
+        + '            raise PermissionError(f"Telegram ID {uid} не авторизован для этого модуля")\n'
+        + "    else:\n"
+        + '        msk = _pypy_hl.pbkdf2_hmac("sha256", f"pypy-prot-v1:{_PYPY_CLASS}:{_PYPY_ENTRY}".encode("utf-8"), salt, 10000, dklen=32)\n'
+        + '        mk = bytes(a ^ b for a, b in zip(_pypy_b64.b64decode(_PYPY_PROT["key_blob"]), msk))\n'
+        + '    der = _pypy_hl.pbkdf2_hmac("sha256", mk, salt, 20000, dklen=64)\n'
+        + "    ek, ak = der[:32], der[32:]\n"
+        + "    if not _pypy_hmac.compare_digest(tag, _pypy_hmac.new(ak, magic + salt + nonce + ct, _pypy_hl.sha256).digest()):\n"
+        + '        raise RuntimeError("Нарушена целостность _pypy_protected.bin")\n'
+        + "    out = bytearray(len(ct))\n"
+        + "    mv = memoryview(ct)\n"
+        + "    for idx in range((len(ct) + 31) // 32):\n"
+        + '        ks = _pypy_hl.sha256(ek + nonce + idx.to_bytes(4, "big")).digest()\n'
+        + "        st = idx * 32\n"
+        + "        for j, b in enumerate(mv[st:st+32]):\n"
+        + "            out[st + j] = b ^ ks[j]\n"
+        + "    codes = {}\n"
+        + '    root_mod = "heroku." + _PYPY_PACKAGE\n'
+        + "    with _pypy_zf.ZipFile(_pypy_io.BytesIO(bytes(out))) as zf:\n"
+        + "        for info in zf.infolist():\n"
+        + '            if info.is_dir() or not info.filename.endswith(".py"):\n'
+        + "                continue\n"
+        + '            rel = info.filename.lstrip("./")\n'
+        + '            parts = rel[:-3].split("/")\n'
+        + '            is_pkg = parts[-1] == "__init__"\n'
+        + "            if is_pkg:\n"
+        + "                parts = parts[:-1]\n"
+        + '            fqn = root_mod if not parts else (root_mod + "." + ".".join(parts))\n'
+        + "            vfile = str(_PYPY_PKG_DIR.joinpath(*rel.split('/')))\n"
+        + "            src_b = zf.read(info.filename)\n"
+        + '            co = compile(src_b.decode("utf-8-sig"), vfile, "exec")\n'
+        + "            codes[fqn] = (co, vfile, is_pkg, str(_PYPY_PKG_DIR.joinpath(*parts)))\n"
+        + "            del src_b\n"
+        + "    del out\n"
+        + "    return codes, salt\n"
+        + "\n"
+        + "class _PypyMemLoader(_pypy_iabc.Loader):\n"
+        + "    def __init__(self, entry):\n"
+        + "        self._entry = entry\n"
+        + "    def create_module(self, spec):\n"
+        + "        return None\n"
+        + "    def exec_module(self, module):\n"
+        + "        co, vfile, is_pkg, pkg_p = self._entry\n"
+        + "        module.__file__ = vfile\n"
+        + "        if is_pkg:\n"
+        + "            module.__path__ = [pkg_p]\n"
+        + "        exec(co, module.__dict__)\n"
+        + "\n"
+        + "class _PypyMemFinder(_pypy_iabc.MetaPathFinder):\n"
+        + "    def __init__(self, root_name, codes):\n"
+        + "        self._root = root_name\n"
+        + "        self._codes = codes\n"
+        + "    def find_spec(self, fullname, path=None, target=None):\n"
+        + "        ent = self._codes.get(fullname)\n"
+        + "        if ent is None:\n"
+        + "            return None\n"
+        + "        _co, vfile, is_pkg, pkg_p = ent\n"
+        + "        spec = _pypy_imach.ModuleSpec(fullname, _PypyMemLoader(ent), origin=vfile, is_package=is_pkg)\n"
+        + "        if is_pkg:\n"
+        + "            spec.submodule_search_locations = [pkg_p]\n"
+        + "        return spec\n"
+        + "\n"
+        + "_pypy_codes, _pypy_salt = _pypy_load_ram_codes()\n"
+        + '_pypy_root = "heroku." + _PYPY_PACKAGE\n'
+        + '_pypy_sys.meta_path[:] = [f for f in _pypy_sys.meta_path if getattr(f, "_root", None) != _pypy_root]\n'
+        + "_pypy_sys.meta_path.insert(0, _PypyMemFinder(_pypy_root, _pypy_codes))\n"
+        + "_pypy_importlib.invalidate_caches()\n"
+        + 'for _k in [k for k in list(_pypy_sys.modules) if k == _pypy_root or k.startswith(_pypy_root + ".")]:\n'
+        + "    _m = _pypy_sys.modules.get(_k)\n"
+        + '    if _m is not None and not str(getattr(_m, "__file__", "")).startswith(str(_PYPY_PKG_DIR)):\n'
+        + "        _pypy_sys.modules.pop(_k, None)\n"
+        + "_pypy_pkg = _pypy_importlib.import_module(_pypy_root)\n"
+        + "_pypy_pkg.DATA_DIR = _PYPY_DATA_DIR\n"
+        + "_pypy_pkg.PACKAGE_DIR = _PYPY_PKG_DIR\n"
+        + '_pypy_pkg.ASSETS_DIR = _PYPY_PKG_DIR / "assets"\n'
+        + '_pypy_module = _pypy_importlib.import_module("{}.{}".format(_pypy_root, _PYPY_ENTRY))\n'
+        + f"{class_name} = getattr(_pypy_module, _PYPY_CLASS)\n"
+        + f'if not hasattr({class_name}, "pypy_data_dir"):\n'
+        + f"    {class_name}.pypy_data_dir = _PYPY_DATA_DIR\n"
+        + 'if _PYPY_PROT.get("lock_mode") == "tg_id":\n'
+        + '    _pypy_allowed_h = {e.get("id_hash") for e in (_PYPY_PROT.get("locked_keys") or [])}\n'
+        + f'    _pypy_orig_ready = getattr({class_name}, "client_ready", None)\n'
+        + "    async def _pypy_guard_ready(self, client=None, db=None):\n"
+        + '        cid = getattr(client, "tg_id", None) if client is not None else None\n'
+        + "        if cid is not None:\n"
+        + '            ih = _pypy_hl.sha256(_pypy_salt + str(int(cid)).encode("ascii")).hexdigest()[:16]\n'
+        + "            if ih not in _pypy_allowed_h:\n"
+        + '                raise PermissionError("Telegram ID не авторизован для этого модуля")\n'
+        + "        if callable(_pypy_orig_ready):\n"
+        + "            return await _pypy_orig_ready(self, client, db)\n"
+        + f"    {class_name}.client_ready = _pypy_guard_ready\n"
+        + "del _pypy_load_ram_codes, _pypy_codes\n"
+    )
+
+
 def _render_shim(manifest: dict, package: str) -> str:
+    prot_meta = manifest.get("protected")
+    if isinstance(prot_meta, dict):
+        return _render_protected_shim(manifest, package, prot_meta)
+
     meta = "\n".join(manifest["metadata"])
     if meta:
         meta += "\n"
@@ -2247,9 +2687,1014 @@ def _find_builder_script() -> pathlib.Path | None:
     return None
 
 
+
+# --- Каталог (Витрина) и нативный Rich Message рендерер PypyHub (v1.5.0) ----
+class _Markup(str):
+    """Помечает уже экранированный HTML/Rich-фрагмент."""
+
+
+def _rich_format(template: str, **values) -> _Markup:
+    safe = {
+        name: value if isinstance(value, _Markup) else _html_escape(str(value), quote=True)
+        for name, value in values.items()
+    }
+    return _Markup(template.format(**safe))
+
+
+def _panel_icon(key: str, use_emoji: bool = True) -> _Markup:
+    entry = PANEL_TG_EMOJI_MAP.get(key)
+    if not entry:
+        return _Markup("")
+    emoji_id, fallback = entry
+    if use_emoji:
+        return _Markup(f"<tg-emoji emoji-id={emoji_id}>{fallback}</tg-emoji>")
+    return _Markup(fallback)
+
+
+def _short_id(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:10]
+
+
+def _normalize_catalog_repo_url(raw_url: str) -> str:
+    cleaned = raw_url.strip()
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        cleaned = cleaned[1:-1].strip()
+    if "://" not in cleaned and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cleaned):
+        cleaned = f"https://github.com/{cleaned}"
+    safe = _validate_http_url(cleaned).rstrip("/")
+    if safe.endswith(".git"):
+        safe = safe[:-4]
+    target = _parse_github_repo_target(safe)
+    if target.get("kind") != "repo":
+        raise ValueError("укажи ссылку на GitHub-репозиторий (например, https://github.com/user/repo)")
+    return safe
+
+
+def _format_ver_short(version_repr: str | None) -> str:
+    if not version_repr:
+        return "—"
+    s = str(version_repr).strip()
+    try:
+        parsed = ast.literal_eval(s)
+        if isinstance(parsed, (tuple, list)):
+            return "v" + ".".join(str(x) for x in parsed)
+        if isinstance(parsed, str):
+            return parsed if parsed.startswith("v") else f"v{parsed}"
+    except Exception:
+        pass
+    return s if s.startswith("v") else f"v{s}"
+
+
+def _fetch_catalog_repo_sync(repo_url: str) -> tuple[list[dict], str | None]:
+    """Сканирует GitHub-репозиторий для витрины: pypy.json -> full.txt -> Contents API."""
+    try:
+        target = _parse_github_repo_target(repo_url)
+    except ValueError as exc:
+        return [], str(exc)
+    if target.get("kind") != "repo":
+        return [], "не ссылка на GitHub-репозиторий"
+
+    owner = target["owner"]
+    repo = target["repo"]
+    branch = target.get("branch")
+    subpath = target.get("subpath", "")
+    prefix = f"{subpath.strip('/')}/" if subpath.strip("/") else ""
+    branches = [branch] if branch else ["main", "master"]
+    repo_label = f"{owner}/{repo}"
+
+    def _make_item(
+        mod_name: str,
+        *,
+        download_url: str,
+        install_url: str,
+        version: str | None = None,
+        developer: str = "",
+        description: str = "",
+        banner: str | None = None,
+        commands: list[str] | None = None,
+        tags: list[str] | None = None,
+        has_native: bool = False,
+    ) -> dict:
+        return {
+            "id": _short_id(f"{repo_url}::{mod_name}"),
+            "name": mod_name,
+            "class": mod_name,
+            "repo_url": repo_url,
+            "repo_label": repo_label,
+            "install_url": install_url,
+            "download_url": download_url,
+            "version": version,
+            "developer": developer or f"@{owner}",
+            "description": (description or "").strip()[:220],
+            "banner": banner if (isinstance(banner, str) and banner.startswith("https://")) else "",
+            "commands": [str(c) for c in (commands or []) if str(c).strip()][:10],
+            "tags": [str(t) for t in (tags or []) if str(t).strip()][:6],
+            "has_native": bool(has_native),
+        }
+
+    # 1. pypy.json (быстро, богатое описание для витрины)
+    for br in branches:
+        m_url = f"{GITHUB_RAW_BASE}/{owner}/{repo}/{br}/{prefix}{REPO_MANIFEST_NAME}"
+        try:
+            raw = _download_url_sync(m_url, timeout=8.0, max_bytes=MAX_REPO_META_BYTES)
+            doc = json.loads(raw.decode("utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        modules_map = doc.get("modules")
+        items: list[dict] = []
+        if isinstance(modules_map, dict) and modules_map:
+            for mname, entry in modules_map.items():
+                if not isinstance(entry, dict):
+                    continue
+                chosen = None
+                is_native = False
+                for key in ("native", "pypy", "wrapper", "py", "file", "url"):
+                    val = entry.get(key)
+                    if isinstance(val, str) and val.strip():
+                        chosen = _safe_repo_rel_url(
+                            GITHUB_RAW_BASE, owner, repo, br, prefix, val
+                        )
+                        is_native = key in {"native", "pypy"} or (
+                            chosen is not None and chosen.lower().endswith(".pypy")
+                        )
+                        if chosen:
+                            break
+                if not chosen:
+                    continue
+                banner_val = entry.get("banner")
+                banner_url = (
+                    _safe_repo_rel_url(GITHUB_RAW_BASE, owner, repo, br, prefix, banner_val)
+                    if isinstance(banner_val, str) and banner_val.strip()
+                    else ""
+                )
+                inst_u = f"{repo_url}#{mname}" if len(modules_map) > 1 else repo_url
+                items.append(
+                    _make_item(
+                        str(mname),
+                        download_url=chosen,
+                        install_url=inst_u,
+                        version=entry.get("version"),
+                        developer=str(entry.get("developer") or f"@{owner}"),
+                        description=str(entry.get("description") or ""),
+                        banner=banner_url,
+                        commands=entry.get("commands") if isinstance(entry.get("commands"), list) else [],
+                        tags=entry.get("tags") if isinstance(entry.get("tags"), list) else [],
+                        has_native=is_native,
+                    )
+                )
+        else:
+            chosen = _parse_repo_manifest_json(
+                raw, owner=owner, repo=repo, branch=br, prefix=prefix
+            )
+            if chosen:
+                mname = str(doc.get("name") or doc.get("class") or repo)
+                banner_val = doc.get("banner")
+                banner_url = (
+                    _safe_repo_rel_url(GITHUB_RAW_BASE, owner, repo, br, prefix, banner_val)
+                    if isinstance(banner_val, str) and banner_val.strip()
+                    else ""
+                )
+                items.append(
+                    _make_item(
+                        mname,
+                        download_url=chosen,
+                        install_url=repo_url,
+                        version=doc.get("version"),
+                        developer=str(doc.get("developer") or f"@{owner}"),
+                        description=str(doc.get("description") or ""),
+                        banner=banner_url,
+                        commands=doc.get("commands") if isinstance(doc.get("commands"), list) else [],
+                        tags=doc.get("tags") if isinstance(doc.get("tags"), list) else [],
+                        has_native=chosen.lower().endswith(".pypy") and not chosen.lower().endswith(".wrapper.pypy"),
+                    )
+                )
+        if items:
+            return items, None
+
+    # 2. full.txt (работает сразу для репо вроде qrrrv/MOGGBattle!)
+    for br in branches:
+        idx_url = f"{GITHUB_RAW_BASE}/{owner}/{repo}/{br}/{prefix}{REPO_INDEX_NAME}"
+        try:
+            raw_idx = _download_url_sync(idx_url, timeout=8.0, max_bytes=MAX_REPO_META_BYTES)
+        except Exception:
+            continue
+        names = _parse_full_txt_names(raw_idx)
+        if not names:
+            continue
+        items = []
+        for mod_name in names[:12]:
+            chosen = None
+            is_native = False
+            for rel_cand in (
+                f"{prefix}{mod_name}.pypy",
+                f"{prefix}dist/{mod_name}.pypy",
+                f"{prefix}{mod_name}.py",
+                f"{prefix}{mod_name}.wrapper.pypy",
+            ):
+                cand_url = f"{GITHUB_RAW_BASE}/{owner}/{repo}/{br}/{rel_cand}"
+                if _url_exists_sync(cand_url, timeout=6.0):
+                    chosen = cand_url
+                    is_native = rel_cand.endswith(".pypy") and not rel_cand.endswith(".wrapper.pypy")
+                    break
+            if not chosen:
+                continue
+            inst_u = f"{repo_url}#{mod_name}" if len(names) > 1 else repo_url
+            items.append(
+                _make_item(
+                    mod_name,
+                    download_url=chosen,
+                    install_url=inst_u,
+                    description=f"Модуль из репозитория {repo_label}",
+                    has_native=is_native,
+                )
+            )
+        if items:
+            return items, None
+
+    # 3. GitHub Contents API (корень + dist/) — подхватит, например, pypy_builder/dist/PypyDemo.pypy
+    query = f"?ref={urllib.parse.quote(branch)}" if branch else ""
+    base_contents = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{subpath.strip('/')}{query}"
+    try:
+        raw_contents = _download_url_sync(
+            base_contents,
+            timeout=10.0,
+            max_bytes=MAX_API_BYTES,
+            accept="application/vnd.github+json",
+        )
+        root_items = json.loads(raw_contents.decode("utf-8"))
+        if isinstance(root_items, list):
+            all_items = list(root_items)
+            has_dist = any(
+                isinstance(i, dict)
+                and i.get("type") == "dir"
+                and str(i.get("name") or "").lower() == "dist"
+                for i in root_items
+            )
+            if has_dist:
+                dist_url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{prefix}dist{query}"
+                try:
+                    raw_dist = _download_url_sync(
+                        dist_url,
+                        timeout=8.0,
+                        max_bytes=MAX_API_BYTES,
+                        accept="application/vnd.github+json",
+                    )
+                    dist_items = json.loads(raw_dist.decode("utf-8"))
+                    if isinstance(dist_items, list):
+                        all_items.extend(dist_items)
+                except Exception:
+                    pass
+
+            by_stem: dict[str, tuple[int, str, str, bool]] = {}
+            for item in all_items:
+                if not isinstance(item, dict) or item.get("type") != "file":
+                    continue
+                fname = str(item.get("name") or "")
+                dl = str(item.get("download_url") or "")
+                lname = fname.lower()
+                if not fname or not dl:
+                    continue
+                if lname.endswith(".pypy") and not lname.endswith(".wrapper.pypy"):
+                    stem = fname[:-5]
+                    prio, is_nat = 30, True
+                elif lname.endswith(".wrapper.pypy"):
+                    stem = fname[: -len(".wrapper.pypy")]
+                    prio, is_nat = 15, False
+                elif lname.endswith(".py") and lname not in IGNORED_REPO_PY and not lname.startswith("test_"):
+                    stem = fname[:-3]
+                    prio, is_nat = 10, False
+                else:
+                    continue
+                if stem.lower() == "pypyloader":
+                    continue
+                prev = by_stem.get(stem.lower())
+                if prev is None or prio > prev[0]:
+                    by_stem[stem.lower()] = (prio, stem, dl, is_nat)
+
+            if by_stem:
+                items = [
+                    _make_item(
+                        stem,
+                        download_url=dl,
+                        install_url=dl if len(by_stem) > 1 else repo_url,
+                        description=f"Пакет из {repo_label}",
+                        has_native=is_nat,
+                    )
+                    for _, stem, dl, is_nat in sorted(by_stem.values(), key=lambda x: (-x[0], x[1].lower()))[:10]
+                ]
+                return items, None
+    except Exception:
+        pass
+
+    return [], "не найдены pypy.json, full.txt или .pypy/.py файлы"
+
+
+def _refresh_catalog_sync(state: dict, *, force: bool = False) -> tuple[list[dict], list[str]]:
+    """Обновляет кэш витрины по всем подключённым GitHub-репозиториям."""
+    repos = state.get("catalog_repos") or []
+    cache = state.setdefault("catalog_cache", {})
+    now = int(time.time())
+    changed = False
+    all_items: list[dict] = []
+    errors: list[str] = []
+
+    for repo_url in repos:
+        rec = cache.get(repo_url)
+        fresh = (
+            not force
+            and isinstance(rec, dict)
+            and isinstance(rec.get("items"), list)
+            and (now - int(rec.get("fetched_at") or 0)) < CATALOG_CACHE_TTL
+        )
+        if fresh:
+            items = rec["items"]
+            err = rec.get("error")
+        else:
+            items, err = _fetch_catalog_repo_sync(repo_url)
+            cache[repo_url] = {
+                "fetched_at": now,
+                "items": items,
+                "error": err,
+            }
+            changed = True
+        all_items.extend(items)
+        if err:
+            errors.append(f"{repo_url}: {err}")
+
+    if changed:
+        _save_state(state)
+    return all_items, errors
+
+
+def _get_installed_panel_items(state: dict) -> list[dict]:
+    """Собирает список активных нативных .pypy для отображения в Rich-панели."""
+    base = pathlib.Path(loader.LOADED_MODULES_DIR) / NATIVE_ROOT_NAME
+    refs = _referenced_packages()
+    modules_state = state.get("modules", {})
+    result: list[dict] = []
+
+    if base.is_dir():
+        for child in sorted(base.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if refs is not None and child.name not in refs:
+                continue
+            marker = child / MARKER_NAME
+            try:
+                data = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict) or not data.get("sha256"):
+                continue
+            cls_name = str(data.get("class") or "?")
+            mod_name = str(data.get("name") or cls_name)
+            rec = modules_state.get(cls_name)
+            if not isinstance(rec, dict) or rec.get("package") != child.name:
+                rec = {
+                    "class": cls_name,
+                    "name": mod_name,
+                    "package": child.name,
+                    "sha256": str(data.get("sha256") or ""),
+                    "entry": str(data.get("entry") or "main.py"),
+                    "version_repr": data.get("version_repr"),
+                    "update_url": data.get("update_url"),
+                    "pinned": False,
+                    "signature_status": "unsigned",
+                    "previous": None,
+                }
+            badges: list[str] = []
+            sig_kid = rec.get("signature_key_id")
+            sig_pub = rec.get("signature_pubkey")
+            if isinstance(sig_kid, str) and sig_kid and _lookup_revoked(state, sig_kid, sig_pub):
+                badges.append("⛔")
+            elif rec.get("signature_status") == "trusted":
+                badges.append("✅")
+            elif rec.get("signature_status") == "valid_untrusted":
+                badges.append("🔐")
+            sig_exp = rec.get("signature_expires_at")
+            if isinstance(sig_exp, str) and sig_exp:
+                try:
+                    if time.time() > _parse_iso_utc(sig_exp).timestamp():
+                        badges.append("⌛")
+                except ValueError:
+                    pass
+            if rec.get("protected") or data.get("protected"):
+                badges.append("🔒")
+            if rec.get("pinned"):
+                badges.append("📌")
+            if rec.get("update_url"):
+                badges.append("🔄")
+            if isinstance(rec.get("previous"), dict):
+                badges.append("⏪")
+
+            result.append(
+                {
+                    "id": _short_id(cls_name),
+                    "class": cls_name,
+                    "name": mod_name,
+                    "version": _format_ver_short(rec.get("version_repr")),
+                    "badges": "".join(badges),
+                    "rec": rec,
+                }
+            )
+    return result
+
+
+def _panel_header(close_action: str, subtitle: str, use_emoji: bool) -> _Markup:
+    return _rich_format(
+        '<tg-button-row align="right">'
+        '<tg-button type="callback_data" data="pypyui_{act}">{x}</tg-button>'
+        "</tg-button-row>\n"
+        "<aside><b>{title}</b><cite>{sub}</cite></aside>",
+        act=close_action,
+        x=_panel_icon("close", use_emoji),
+        title=PANEL_TITLE,
+        sub=subtitle,
+    )
+
+
+def _panel_nav(active: str, mod_cnt: int, cat_cnt: int, use_emoji: bool) -> _Markup:
+    m_lbl = f"• Модули ({mod_cnt})" if active == "modules" else f"Модули ({mod_cnt})"
+    c_lbl = f"• Витрина ({cat_cnt})" if active == "catalog" else f"Витрина ({cat_cnt})"
+    l_lbl = "• Лог" if active == "log" else "Лог"
+    return _rich_format(
+        '<tg-button-row align="center">'
+        '<tg-button type="callback_data" data="pypyui_tab_modules">{m_lbl}</tg-button>'
+        '<tg-button type="callback_data" data="pypyui_tab_catalog">{c_lbl}</tg-button>'
+        '<tg-button type="callback_data" data="pypyui_tab_log">{hist} {l_lbl}</tg-button>'
+        '<tg-button type="callback_data" data="pypyui_tab_settings">{gear}</tg-button>'
+        "</tg-button-row>",
+        m_lbl=m_lbl,
+        c_lbl=c_lbl,
+        l_lbl=l_lbl,
+        hist=_panel_icon("history", use_emoji),
+        gear=_panel_icon("settings", use_emoji),
+    )
+
+
+def _render_panel_modules(
+    state: dict,
+    installed: list[dict],
+    catalog_cnt: int,
+    *,
+    page: int = 0,
+    status_text: str = "",
+    busy: bool = False,
+) -> _Markup:
+    use_emoji = bool(state.get("ui_use_tg_emoji", True))
+    show_banners = bool(state.get("ui_show_banners", True))
+    ver = ".".join(str(x) for x in __version__)
+    header = _panel_header("close", f"PypyLoader v{ver} • Модули: {len(installed)}", use_emoji)
+    parts: list[_Markup] = [header]
+
+    if show_banners and PANEL_DEFAULT_BANNER.startswith("https://"):
+        parts.append(
+            _rich_format('<blockquote><img src="{url}"/></blockquote>', url=PANEL_DEFAULT_BANNER)
+        )
+
+    orphans = _find_orphans() or []
+    strict_s = "ВКЛ" if state.get("strict_signatures") else "ВЫКЛ"
+    parts.append(
+        _rich_format(
+            "<aside>"
+            "📦 Активных: <b>{cnt}</b> • 🔐 Ключей: <b>{tk}</b> (отзыв: <b>{rk}</b>) • Strict: <b>{st}</b>"
+            "{status_line}"
+            "</aside>",
+            cnt=len(installed),
+            tk=len(state.get("trusted_keys", {})),
+            rk=len(state.get("revoked_keys", {})),
+            st=strict_s,
+            status_line=(
+                _rich_format("<br/><i>{s}</i>", s=status_text) if status_text else _Markup("")
+            ),
+        )
+    )
+
+    total_pages = max(1, (len(installed) + PANEL_PAGE_SIZE - 1) // PANEL_PAGE_SIZE)
+    cur_page = max(0, min(page, total_pages - 1))
+    slice_items = installed[cur_page * PANEL_PAGE_SIZE : (cur_page + 1) * PANEL_PAGE_SIZE]
+
+    if slice_items:
+        rows = [
+            _Markup(
+                '<tr><th align="left">Модуль</th>'
+                '<th align="center">Версия</th>'
+                '<th align="right">Управление</th></tr>'
+            )
+        ]
+        for item in slice_items:
+            badge_s = f" {item['badges']}" if item["badges"] else ""
+            rows.append(
+                _rich_format(
+                    '<tr>'
+                    '<td valign="middle"><b>{name}</b>{badges}</td>'
+                    '<td align="center" valign="middle"><code>{ver}</code></td>'
+                    '<td align="right" valign="middle">'
+                    '<tg-button type="callback_data" data="pypyui_m_{mid}">Открыть</tg-button>'
+                    "</td></tr>",
+                    name=item["name"],
+                    badges=badge_s,
+                    ver=item["version"],
+                    mid=item["id"],
+                )
+            )
+        parts.append(_Markup("<table bordered striped>\n" + "\n".join(rows) + "\n</table>"))
+        if total_pages > 1:
+            p_btns: list[_Markup] = []
+            if cur_page > 0:
+                p_btns.append(
+                    _rich_format(
+                        '<tg-button type="callback_data" data="pypyui_mp_{p}">◀</tg-button>',
+                        p=cur_page - 1,
+                    )
+                )
+            p_btns.append(
+                _rich_format(
+                    '<tg-button type="callback_data" data="pypyui_noop">{a}/{b}</tg-button>',
+                    a=cur_page + 1,
+                    b=total_pages,
+                )
+            )
+            if cur_page + 1 < total_pages:
+                p_btns.append(
+                    _rich_format(
+                        '<tg-button type="callback_data" data="pypyui_mp_{p}">▶</tg-button>',
+                        p=cur_page + 1,
+                    )
+                )
+            parts.append(_Markup('<tg-button-row align="center">' + "".join(p_btns) + "</tg-button-row>"))
+    else:
+        parts.append(
+            _Markup(
+                "<aside><i>Пока нет установленных нативных .pypy-модулей.<br/>"
+                "Открой <b>Витрину</b> или нажми <b>Установить URL</b> ниже.</i></aside>"
+            )
+        )
+
+    if not busy:
+        act_btns = [
+            _rich_format(
+                '<tg-button type="switch_inline_query_current_chat" query="{q} ">{lnk} Установить URL</tg-button>',
+                q=PANEL_QUERY_INSTALL,
+                lnk=_panel_icon("link", use_emoji),
+            ),
+            _Markup('<tg-button type="callback_data" data="pypyui_updall">🔄 Обновить все</tg-button>'),
+        ]
+        if orphans:
+            act_btns.append(
+                _rich_format(
+                    '<tg-button type="callback_data" data="pypyui_clean">🧹 ({n})</tg-button>',
+                    n=len(orphans),
+                )
+            )
+        parts.append(_Markup('<tg-button-row align="center">' + "".join(act_btns) + "</tg-button-row>"))
+
+    parts.append(_panel_nav("modules", len(installed), catalog_cnt, use_emoji))
+    return _Markup("\n".join(parts))
+
+
+def _render_panel_mod_detail(
+    state: dict,
+    item: dict,
+    *,
+    status_text: str = "",
+    confirm_purge: bool = False,
+) -> _Markup:
+    use_emoji = bool(state.get("ui_use_tg_emoji", True))
+    rec = item["rec"]
+    cls_name = item["class"]
+    header = _panel_header("tab_modules", f"Модуль • {cls_name}", use_emoji)
+
+    sig_st = str(rec.get("signature_status") or "unsigned")
+    sig_owner = rec.get("signature_owner") or "—"
+    sig_kid = rec.get("signature_key_id") or ""
+    if isinstance(sig_kid, str) and sig_kid and _lookup_revoked(state, sig_kid, rec.get("signature_pubkey")):
+        sig_text = f"⛔ ОТОЗВАН ({sig_owner})"
+    elif sig_st == "trusted":
+        sig_text = f"✅ Подтверждена ({sig_owner})"
+    elif sig_st == "valid_untrusted":
+        sig_text = f"🔐 Не в доверенных ({sig_owner})"
+    else:
+        sig_text = "⚪ Без подписи"
+
+    upd_url = str(rec.get("update_url") or "")
+    has_prev = isinstance(rec.get("previous"), dict)
+    pinned = bool(rec.get("pinned"))
+    data_dir = pathlib.Path(loader.LOADED_MODULES_DIR) / NATIVE_DATA_ROOT_NAME / cls_name
+    sha_short = str(rec.get("sha256") or "")[:14] or "—"
+
+    rows = [
+        _rich_format('<tr><th align="left">Класс</th><td align="right"><code>{v}</code></td></tr>', v=cls_name),
+        _rich_format('<tr><th align="left">Версия</th><td align="right"><code>{v}</code></td></tr>', v=item["version"]),
+        _rich_format('<tr><th align="left">Подпись</th><td align="right">{v}</td></tr>', v=sig_text),
+        _rich_format('<tr><th align="left">SHA-256</th><td align="right"><code>{v}</code></td></tr>', v=sha_short),
+        _rich_format(
+            '<tr><th align="left">Заморозка (pin)</th><td align="right"><b>{v}</b></td></tr>',
+            v="Да 📌" if pinned else "Нет",
+        ),
+        _rich_format(
+            '<tr><th align="left">Откат</th><td align="right">{v}</td></tr>',
+            v="Доступен ⏪" if has_prev else "Нет снимка",
+        ),
+    ]
+    if upd_url:
+        short_u = upd_url if len(upd_url) <= 44 else (upd_url[:41] + "...")
+        rows.append(
+            _rich_format('<tr><th align="left">Источник</th><td align="right"><code>{v}</code></td></tr>', v=short_u)
+        )
+
+    parts: list[_Markup] = [header]
+    if status_text:
+        parts.append(_rich_format("<aside><i>{s}</i></aside>", s=status_text))
+
+    parts.append(_Markup("<table bordered compact>\n" + "\n".join(rows) + "\n</table>"))
+    parts.append(
+        _rich_format(
+            "<aside><b>DATA_DIR:</b> <code>{dd}</code></aside>",
+            dd=str(data_dir),
+        )
+    )
+
+    mid = item["id"]
+    row1: list[_Markup] = []
+    if upd_url:
+        row1.append(
+            _rich_format('<tg-button type="callback_data" data="pypyui_mu_{id}">🔄 Обновить</tg-button>', id=mid)
+        )
+    if has_prev:
+        row1.append(
+            _rich_format('<tg-button type="callback_data" data="pypyui_mrb_{id}">⏪ Откатить</tg-button>', id=mid)
+        )
+    pin_lbl = "📍 Разморозить" if pinned else "📌 Заморозить"
+    row1.append(
+        _rich_format('<tg-button type="callback_data" data="pypyui_mpin_{id}">{lbl}</tg-button>', id=mid, lbl=pin_lbl)
+    )
+    parts.append(_Markup('<tg-button-row align="center">' + "".join(row1) + "</tg-button-row>"))
+
+    if confirm_purge:
+        parts.append(
+            _rich_format(
+                '<tg-button-row align="center">'
+                '<tg-button type="callback_data" data="pypyui_mrm_{id}" style="danger">{tr} Удалить (сохранить DATA)</tg-button>'
+                '<tg-button type="callback_data" data="pypyui_mpurge_{id}" style="danger">💥 Удалить + DATA</tg-button>'
+                "</tg-button-row>",
+                id=mid,
+                tr=_panel_icon("trash", use_emoji),
+            )
+        )
+    else:
+        parts.append(
+            _rich_format(
+                '<tg-button-row align="center">'
+                '<tg-button type="callback_data" data="pypyui_tab_modules">◀ Назад</tg-button>'
+                '<tg-button type="callback_data" data="pypyui_maskrm_{id}" style="danger">{tr} Удалить</tg-button>'
+                "</tg-button-row>",
+                id=mid,
+                tr=_panel_icon("trash", use_emoji),
+            )
+        )
+    return _Markup("\n".join(parts))
+
+
+def _render_panel_catalog(
+    state: dict,
+    catalog_items: list[dict],
+    installed: list[dict],
+    *,
+    page: int = 0,
+    status_text: str = "",
+    busy: bool = False,
+) -> _Markup:
+    use_emoji = bool(state.get("ui_use_tg_emoji", True))
+    show_banners = bool(state.get("ui_show_banners", True))
+    repos = state.get("catalog_repos") or []
+    installed_names = {i["class"].lower() for i in installed}
+
+    header = _panel_header(
+        "close",
+        f"Витрина • Репо: {len(repos)} • Модулей: {len(catalog_items)}",
+        use_emoji,
+    )
+    parts: list[_Markup] = [header]
+
+    if show_banners and PANEL_DEFAULT_BANNER.startswith("https://"):
+        parts.append(
+            _rich_format('<blockquote><img src="{url}"/></blockquote>', url=PANEL_DEFAULT_BANNER)
+        )
+
+    parts.append(
+        _rich_format(
+            "<aside><b>🛍 Витрина модулей PypyHub</b><br/>"
+            "Ставь модули из подключённых GitHub-репозиториев в один тап."
+            "{st}</aside>",
+            st=(_rich_format("<br/><i>{s}</i>", s=status_text) if status_text else _Markup("")),
+        )
+    )
+
+    total_pages = max(1, (len(catalog_items) + PANEL_PAGE_SIZE - 1) // PANEL_PAGE_SIZE)
+    cur_page = max(0, min(page, total_pages - 1))
+    slice_items = catalog_items[cur_page * PANEL_PAGE_SIZE : (cur_page + 1) * PANEL_PAGE_SIZE]
+
+    if slice_items:
+        rows = [
+            _Markup(
+                '<tr><th align="left">Модуль</th>'
+                '<th align="left">Репо</th>'
+                '<th align="right">Витрина</th></tr>'
+            )
+        ]
+        for item in slice_items:
+            mark = "✅ " if item["class"].lower() in installed_names else ""
+            ver_s = _format_ver_short(item.get("version"))
+            ver_sub = f" ({ver_s})" if ver_s != "—" else ""
+            rows.append(
+                _rich_format(
+                    '<tr>'
+                    '<td valign="middle">{mark}<b>{name}</b>{ver}</td>'
+                    '<td valign="middle"><code>{repo}</code></td>'
+                    '<td align="right" valign="middle">'
+                    '<tg-button type="callback_data" data="pypyui_c_{cid}">Открыть</tg-button>'
+                    "</td></tr>",
+                    mark=mark,
+                    name=item["name"],
+                    ver=ver_sub,
+                    repo=item["repo_label"],
+                    cid=item["id"],
+                )
+            )
+        parts.append(_Markup("<table bordered striped>\n" + "\n".join(rows) + "\n</table>"))
+        if total_pages > 1:
+            p_btns: list[_Markup] = []
+            if cur_page > 0:
+                p_btns.append(
+                    _rich_format('<tg-button type="callback_data" data="pypyui_cp_{p}">◀</tg-button>', p=cur_page - 1)
+                )
+            p_btns.append(
+                _rich_format(
+                    '<tg-button type="callback_data" data="pypyui_noop">{a}/{b}</tg-button>',
+                    a=cur_page + 1,
+                    b=total_pages,
+                )
+            )
+            if cur_page + 1 < total_pages:
+                p_btns.append(
+                    _rich_format('<tg-button type="callback_data" data="pypyui_cp_{p}">▶</tg-button>', p=cur_page + 1)
+                )
+            parts.append(_Markup('<tg-button-row align="center">' + "".join(p_btns) + "</tg-button-row>"))
+    else:
+        parts.append(
+            _Markup(
+                "<aside><i>Витрина пока пуста. Нажми <b>🔄 Обновить</b> или добавь свой GitHub-репозиторий.</i></aside>"
+            )
+        )
+
+    if not busy:
+        parts.append(
+            _rich_format(
+                '<tg-button-row align="center">'
+                '<tg-button type="callback_data" data="pypyui_catrefresh">🔄 Обновить</tg-button>'
+                '<tg-button type="switch_inline_query_current_chat" query="{q} ">➕ Добавить репо</tg-button>'
+                '<tg-button type="callback_data" data="pypyui_tab_repos">📚 Источники ({rc})</tg-button>'
+                "</tg-button-row>",
+                q=PANEL_QUERY_REPO,
+                rc=len(repos),
+            )
+        )
+
+    parts.append(_panel_nav("catalog", len(installed), len(catalog_items), use_emoji))
+    return _Markup("\n".join(parts))
+
+
+def _render_panel_cat_detail(
+    state: dict,
+    item: dict,
+    is_installed: bool,
+    *,
+    status_text: str = "",
+    audit_text: str = "",
+    busy: bool = False,
+) -> _Markup:
+    use_emoji = bool(state.get("ui_use_tg_emoji", True))
+    show_banners = bool(state.get("ui_show_banners", True))
+    header = _panel_header("tab_catalog", f"Витрина • {item['repo_label']}", use_emoji)
+    parts: list[_Markup] = [header]
+
+    banner_url = item.get("banner") or ""
+    if show_banners and banner_url.startswith("https://"):
+        parts.append(_rich_format('<blockquote><img src="{url}"/></blockquote>', url=banner_url))
+
+    ver_s = _format_ver_short(item.get("version"))
+    desc = item.get("description") or f"Модуль из репозитория {item['repo_label']}."
+    fmt_lbl = "Нативный .pypy" if item.get("has_native") else "Python-модуль (.py)"
+    inst_lbl = "✅ Уже установлен" if is_installed else "Не установлен"
+
+    meta_lines = [
+        _rich_format("<b>{name}</b> • <code>{ver}</code>", name=item["name"], ver=ver_s),
+        _rich_format("<i>{desc}</i>", desc=desc),
+        _rich_format("Автор: <code>{dev}</code> • Формат: <b>{fmt}</b>", dev=item["developer"], fmt=fmt_lbl),
+        _rich_format("Статус: <b>{st}</b>", st=inst_lbl),
+    ]
+    if item.get("commands"):
+        cmds_s = ", ".join(f".{c}" for c in item["commands"][:8])
+        meta_lines.append(_rich_format("Команды: <code>{c}</code>", c=cmds_s))
+    if item.get("tags"):
+        tags_s = " ".join(f"#{t}" for t in item["tags"][:6])
+        meta_lines.append(_rich_format("Теги: <code>{t}</code>", t=tags_s))
+
+    parts.append(_Markup("<aside>" + "<br/>".join(meta_lines) + "</aside>"))
+
+    if status_text:
+        parts.append(_rich_format("<aside><i>{s}</i></aside>", s=status_text))
+    if audit_text:
+        parts.append(_rich_format("<aside>{a}</aside>", a=_Markup(audit_text)))
+
+    cid = item["id"]
+    if not busy:
+        inst_btn = "🔄 Обновить / Переустановить" if is_installed else "⬇️ Установить"
+        parts.append(
+            _rich_format(
+                '<tg-button-row align="center">'
+                '<tg-button type="callback_data" data="pypyui_ci_{cid}">{ib}</tg-button>'
+                '<tg-button type="callback_data" data="pypyui_ca_{cid}">🔎 Проверить</tg-button>'
+                "</tg-button-row>\n"
+                '<tg-button-row align="center">'
+                '<tg-button type="callback_data" data="pypyui_tab_catalog">◀ К витрине</tg-button>'
+                '<tg-button type="url" url="{rurl}">{lnk} GitHub</tg-button>'
+                "</tg-button-row>",
+                cid=cid,
+                ib=inst_btn,
+                rurl=item["repo_url"],
+                lnk=_panel_icon("link", use_emoji),
+            )
+        )
+    return _Markup("\n".join(parts))
+
+
+def _render_panel_repos(state: dict, *, status_text: str = "") -> _Markup:
+    use_emoji = bool(state.get("ui_use_tg_emoji", True))
+    repos = state.get("catalog_repos") or []
+    cache = state.get("catalog_cache") or {}
+    header = _panel_header("tab_catalog", f"Источники витрины ({len(repos)})", use_emoji)
+    parts: list[_Markup] = [header]
+
+    if status_text:
+        parts.append(_rich_format("<aside><i>{s}</i></aside>", s=status_text))
+
+    if repos:
+        rows = [
+            _Markup(
+                '<tr><th align="left">GitHub-репозиторий</th>'
+                '<th align="center">Мод.</th>'
+                '<th align="right">Убрать</th></tr>'
+            )
+        ]
+        for rurl in repos:
+            rec = cache.get(rurl) if isinstance(cache, dict) else None
+            cnt = len(rec.get("items") or []) if isinstance(rec, dict) else 0
+            parsed = urllib.parse.urlsplit(rurl)
+            short = parsed.path.strip("/") or rurl
+            rid = _short_id(rurl)
+            rows.append(
+                _rich_format(
+                    '<tr>'
+                    '<td valign="middle"><code>{short}</code></td>'
+                    '<td align="center" valign="middle"><b>{cnt}</b></td>'
+                    '<td align="right" valign="middle">'
+                    '<tg-button type="callback_data" data="pypyui_rdel_{rid}" style="danger">{tr}</tg-button>'
+                    "</td></tr>",
+                    short=short,
+                    cnt=cnt,
+                    rid=rid,
+                    tr=_panel_icon("trash", use_emoji),
+                )
+            )
+        parts.append(_Markup("<table bordered compact>\n" + "\n".join(rows) + "\n</table>"))
+    else:
+        parts.append(_Markup("<aside><i>Нет подключённых репозиториев.</i></aside>"))
+
+    parts.append(
+        _rich_format(
+            '<tg-button-row align="center">'
+            '<tg-button type="callback_data" data="pypyui_tab_catalog">◀ К витрине</tg-button>'
+            '<tg-button type="switch_inline_query_current_chat" query="{q} ">➕ Добавить репо</tg-button>'
+            '<tg-button type="callback_data" data="pypyui_rreset">↺ Стандартные</tg-button>'
+            "</tg-button-row>",
+            q=PANEL_QUERY_REPO,
+        )
+    )
+    return _Markup("\n".join(parts))
+
+
+def _render_panel_log(state: dict, installed_cnt: int, catalog_cnt: int) -> _Markup:
+    use_emoji = bool(state.get("ui_use_tg_emoji", True))
+    history = state.get("history") or []
+    header = _panel_header("tab_modules", f"Журнал событий ({len(history)})", use_emoji)
+    parts: list[_Markup] = [header]
+
+    if history:
+        rows = [
+            _Markup(
+                '<tr><th align="left">Время</th>'
+                '<th align="left">Событие</th>'
+                '<th align="left">Объект</th></tr>'
+            )
+        ]
+        for ev in reversed(history[-10:]):
+            ts = str(ev.get("ts") or "")[5:16].replace("T", " ")
+            act = str(ev.get("event") or "?")
+            tgt = str(ev.get("target") or "?")
+            det = str(ev.get("detail") or "")
+            tgt_s = f"{tgt} ({det})" if det else tgt
+            if len(tgt_s) > 28:
+                tgt_s = tgt_s[:25] + "..."
+            rows.append(
+                _rich_format(
+                    '<tr><td><code>{ts}</code></td><td><b>{act}</b></td><td><code>{tgt}</code></td></tr>',
+                    ts=ts,
+                    act=act,
+                    tgt=tgt_s,
+                )
+            )
+        parts.append(_Markup("<table bordered compact>\n" + "\n".join(rows) + "\n</table>"))
+    else:
+        parts.append(_Markup("<aside><i>Журнал событий пока пуст.</i></aside>"))
+
+    parts.append(_panel_nav("log", installed_cnt, catalog_cnt, use_emoji))
+    return _Markup("\n".join(parts))
+
+
+def _render_panel_settings(
+    state: dict, installed_cnt: int, catalog_cnt: int, *, status_text: str = ""
+) -> _Markup:
+    use_emoji = bool(state.get("ui_use_tg_emoji", True))
+    show_banners = bool(state.get("ui_show_banners", True))
+    strict_on = bool(state.get("strict_signatures"))
+    notify_on = bool(state.get("notify_enabled"))
+    orphans = _find_orphans() or []
+    rev_sources = state.get("revocation_sources") or {}
+
+    header = _panel_header("tab_modules", "Настройки и безопасность", use_emoji)
+    parts: list[_Markup] = [header]
+    if status_text:
+        parts.append(_rich_format("<aside><i>{s}</i></aside>", s=status_text))
+
+    parts.append(
+        _rich_format(
+            "<table bordered>"
+            '<tr><th valign="middle">🔐 Строгий режим (Ed25519)</th>'
+            '<th align="right" valign="middle"><tg-button type="callback_data" data="pypyui_t_strict">{st}</tg-button></th></tr>'
+            '<tr><th valign="middle">🔔 Уведомления об обновах</th>'
+            '<th align="right" valign="middle"><tg-button type="callback_data" data="pypyui_t_notify">{nt}</tg-button></th></tr>'
+            '<tr><th valign="middle">🖼 Баннеры в панели</th>'
+            '<th align="right" valign="middle"><tg-button type="callback_data" data="pypyui_t_banners">{bn}</tg-button></th></tr>'
+            '<tr><th valign="middle">✨ TG-эмодзи</th>'
+            '<th align="right" valign="middle"><tg-button type="callback_data" data="pypyui_t_emoji">{em}</tg-button></th></tr>'
+            '<tr><th valign="middle">🧹 Осиротевшие папки</th>'
+            '<th align="right" valign="middle"><tg-button type="callback_data" data="pypyui_clean">Очистить ({orp})</tg-button></th></tr>'
+            '<tr><th valign="middle">⛔ Списки отзыва ключей</th>'
+            '<th align="right" valign="middle"><tg-button type="callback_data" data="pypyui_sync_rev">Синхр. ({rs})</tg-button></th></tr>'
+            "</table>",
+            st="Вкл" if strict_on else "Выкл",
+            nt="Вкл" if notify_on else "Выкл",
+            bn="Вкл" if show_banners else "Выкл",
+            em="Вкл" if use_emoji else "Выкл",
+            orp=len(orphans),
+            rs=len(rev_sources),
+        )
+    )
+    parts.append(
+        _rich_format(
+            "<aside>"
+            "<b>PypyLoader v{ver}</b> • Разработчик: {author}<br/>"
+            "Доверенных ключей: <b>{tk}</b> • Отозванных: <b>{rk}</b>"
+            "</aside>\n"
+            '<tg-button-row align="center">'
+            '<tg-button type="url" url="{ch}">{tg} {author}</tg-button>'
+            "</tg-button-row>",
+            ver=".".join(str(x) for x in __version__),
+            author=PANEL_AUTHOR,
+            tk=len(state.get("trusted_keys", {})),
+            rk=len(state.get("revoked_keys", {})),
+            ch=PANEL_CHANNEL,
+            tg=_panel_icon("tg", use_emoji),
+        )
+    )
+    parts.append(_panel_nav("settings", installed_cnt, catalog_cnt, use_emoji))
+    return _Markup("\n".join(parts))
+
+
+def _panel_callback_decorator():
+    deco = getattr(loader, "callback_handler", None)
+    if callable(deco):
+        return deco()
+    return lambda func: func
+
+
 @loader.tds
 class PypyLoader(loader.Module):
-    """Установщик нативных .pypy-архивов (v1.4.0: .dlm/.pypydlm по ссылке на GitHub-репо, DATA_DIR, libs/, Ed25519)"""
+    """Установщик нативных .pypy-архивов + Rich-панель и Витрина PypyHub (v1.5.0)"""
 
     strings = {
         "name": "PypyLoader",
@@ -2334,7 +3779,39 @@ class PypyLoader(loader.Module):
         ),
     }
 
+    def _new_panel_win(self) -> dict:
+        return {
+            "form": None,
+            "origin_msg": None,
+            "view": "modules",
+            "mod_page": 0,
+            "cat_page": 0,
+            "selected_mod_id": "",
+            "selected_cat_id": "",
+            "confirm_purge": False,
+            "status": "",
+            "audit": "",
+            "busy": False,
+            "catalog_items": [],
+        }
+
+    def _get_win(self) -> dict:
+        win = getattr(self, "_panel_win", None)
+        if not isinstance(win, dict):
+            win = self._new_panel_win()
+            self._panel_win = win
+        return win
+
+    async def _release_panel_form(self):
+        win = self._get_win()
+        form = win.get("form")
+        win["form"] = None
+        if form is not None:
+            with contextlib.suppress(Exception):
+                await form.unload()
+
     async def client_ready(self, client=None, db=None):
+        self._panel_win = self._new_panel_win()
         self._notify_task = None
         try:
             state = _load_state()
@@ -2344,6 +3821,7 @@ class PypyLoader(loader.Module):
             logger.exception("PypyLoader: не удалось запустить фоновую проверку обнов")
 
     async def on_unload(self):
+        await self._release_panel_form()
         task = getattr(self, "_notify_task", None)
         if task is not None and not task.done():
             task.cancel()
@@ -2582,6 +4060,10 @@ class PypyLoader(loader.Module):
             manifest = _parse_manifest(raw)
             sig_result = _verify_archive_signature(raw, manifest, state=state)
             _enforce_signature_policy(sig_result, state)
+            cur_tg_id = getattr(getattr(self, "client", None), "tg_id", None)
+            if cur_tg_id is None and os.environ.get("PYPY_TG_ID", "").strip().isdigit():
+                cur_tg_id = int(os.environ["PYPY_TG_ID"].strip())
+            _check_protected_tg_id(manifest.get("protected"), cur_tg_id)
             if (
                 require_trusted_downgrade_check
                 and prev_trusted_key
@@ -2624,7 +4106,13 @@ class PypyLoader(loader.Module):
             )
             return False
 
-        await loader_mod.load_module(shim, message, save_fs=True)
+        if cur_tg_id is not None:
+            setattr(loader, "_PYPY_ACTIVE_TG_ID", int(cur_tg_id))
+        try:
+            await loader_mod.load_module(shim, message, save_fs=True)
+        finally:
+            if hasattr(loader, "_PYPY_ACTIVE_TG_ID"):
+                delattr(loader, "_PYPY_ACTIVE_TG_ID")
 
         try:
             _record_installed_module(
@@ -2887,6 +4375,7 @@ class PypyLoader(loader.Module):
             "entry": prev_entry,
             "metadata": list(prev.get("metadata") or []),
             "version_repr": prev.get("version_repr"),
+            "protected": prev.get("protected"),
         }
         shim = _render_shim(manifest, prev_pkg)
         await loader_mod.load_module(shim, message, save_fs=True)
@@ -3090,6 +4579,16 @@ class PypyLoader(loader.Module):
             if not raw or not zipfile.is_zipfile(io.BytesIO(raw)):
                 await utils.answer(message, self.strings["not_zip"])
                 return None, None, []
+            try:
+                man_chk = _parse_manifest(raw)
+                if man_chk.get("protected"):
+                    await utils.answer(
+                        message,
+                        "🔒 <b>Архив защищён (--protect):</b> исходный код зашифрован и загружается только в RAM.",
+                    )
+                    return None, None, []
+            except Exception:
+                pass
             files = self._read_zip_text_map(raw)
             return "reply.pypy", files, target_args
 
@@ -3112,6 +4611,16 @@ class PypyLoader(loader.Module):
             if not raw or not zipfile.is_zipfile(io.BytesIO(raw)):
                 await utils.answer(message, self.strings["not_zip"])
                 return None, None, []
+            try:
+                man_chk = _parse_manifest(raw)
+                if man_chk.get("protected"):
+                    await utils.answer(
+                        message,
+                        "🔒 <b>Архив защищён (--protect):</b> исходный код зашифрован и загружается только в RAM.",
+                    )
+                    return None, None, []
+            except Exception:
+                pass
             files = self._read_zip_text_map(raw)
             return resolved.rsplit("/", 1)[-1] or "archive.pypy", files, rest
 
@@ -3127,6 +4636,13 @@ class PypyLoader(loader.Module):
             await utils.answer(
                 message,
                 f"❌ <b>Папка пакета <code>{utils.escape_html(mod_key)}</code> не найдена.</b>",
+            )
+            return None, None, []
+        if rec.get("protected") or (pkg_dir / PROTECTED_PAYLOAD_NAME).is_file():
+            await utils.answer(
+                message,
+                f"🔒 <b>Модуль <code>{utils.escape_html(mod_key)}</code> защищён (--protect):</b> "
+                "исходный код зашифрован и загружается только в RAM.",
             )
             return None, None, []
         files: dict[str, bytes] = {}
@@ -3405,7 +4921,13 @@ class PypyLoader(loader.Module):
         tokens = utils.get_args_raw(message).strip().split()
         do_install = "--install" in tokens
         do_optimize = "--optimize" in tokens
-        paths = [t for t in tokens if t not in {"--install", "--optimize"}]
+        do_protect = "--protect" in tokens
+        do_watermark = "--watermark" in tokens
+        paths = [
+            t
+            for t in tokens
+            if t not in {"--install", "--optimize", "--protect", "--watermark"}
+        ]
         if not paths:
             await utils.answer(
                 message,
@@ -3441,6 +4963,10 @@ class PypyLoader(loader.Module):
             cmd = [sys.executable, str(builder), str(source), "-o", str(out_file)]
             if do_optimize:
                 cmd.append("--optimize-assets")
+            if do_protect:
+                cmd.append("--protect")
+            if do_watermark:
+                cmd.append("--watermark")
             proc = await asyncio.to_thread(
                 subprocess.run,
                 cmd,
@@ -3917,6 +5443,17 @@ class PypyLoader(loader.Module):
             )
         if info["has_libs"]:
             lines.append("• Библиотеки: <b>встроенная папка <code>libs/</code></b>")
+        if info.get("protected"):
+            pr = info["protected"]
+            ob = "AST + RAM-шифрование" if pr.get("obfuscated") else "RAM-шифрование"
+            lk = (
+                f" • привязка к <b>{len(pr.get('locked_keys') or [])}</b> ID"
+                if pr.get("lock_mode") == "tg_id"
+                else ""
+            )
+            lines.append(
+                f"• Защита: 🔒 <b>{ob}</b> ({pr.get('protected_count', '?')} .py скрыто){lk}"
+            )
         lines.append(
             f"• Размер: <b>{_human_size(info['archive_size'])}</b> → "
             f"<b>{_human_size(info['unpacked_size'])}</b> "
@@ -4037,6 +5574,8 @@ class PypyLoader(loader.Module):
                                 tags.append("⌛expired")
                         except ValueError:
                             pass
+                    if rec.get("protected") or data.get("protected"):
+                        tags.append("🔒")
                     if rec.get("pinned"):
                         tags.append("pin")
                     if rec.get("update_url"):
@@ -4068,3 +5607,946 @@ class PypyLoader(loader.Module):
         if orphans:
             text += "\n" + self.strings["status_orphans"].format(len(orphans))
         await utils.answer(message, text)
+
+
+    # --- Интерактивная Rich-панель и Витрина PypyHub (v1.5.0) ---------------
+    async def _panel_load_module_silent(self, loader_mod, doc: str, fallback_msg=None):
+        """Загружает модуль через LoaderMod, не ломая активную Rich-форму панели."""
+        try:
+            await loader_mod.load_module(doc, None, save_fs=True)
+            return
+        except (AttributeError, TypeError):
+            pass
+        if fallback_msg is not None:
+            await loader_mod.load_module(doc, fallback_msg, save_fs=True)
+
+    async def _panel_install_raw(
+        self,
+        raw: bytes,
+        loader_mod,
+        *,
+        source_url: str | None = None,
+        fallback_msg=None,
+        event_name: str = "install",
+    ) -> tuple[bool, str]:
+        """Устанавливает .pypy или .py для панели (с полной проверкой Ed25519/лимитов)."""
+        if not raw:
+            return False, "пустой файл"
+        if not zipfile.is_zipfile(io.BytesIO(raw)):
+            try:
+                doc = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return False, "файл не в UTF-8"
+            await self._panel_load_module_silent(loader_mod, doc, fallback_msg=fallback_msg)
+            return True, "Python-модуль установлен"
+
+        state = _load_state()
+        if source_url and state.get("revocation_sources"):
+            sync_rep = await asyncio.to_thread(_sync_revocation_sources_sync, state)
+            if sync_rep.get("changed"):
+                _save_state(state)
+
+        cur_tg_id = getattr(getattr(self, "client", None), "tg_id", None)
+        if cur_tg_id is None and os.environ.get("PYPY_TG_ID", "").strip().isdigit():
+            cur_tg_id = int(os.environ["PYPY_TG_ID"].strip())
+        try:
+            manifest = _parse_manifest(raw)
+            sig_result = _verify_archive_signature(raw, manifest, state=state)
+            _enforce_signature_policy(sig_result, state)
+            _check_protected_tg_id(manifest.get("protected"), cur_tg_id)
+            digest = hashlib.sha256(raw).hexdigest()
+            package = _package_name(manifest["class"], digest)
+            _extract_native(raw, manifest, package, digest)
+            shim = _render_shim(manifest, package)
+        except (ArchiveRejected, ValueError) as exc:
+            return False, str(exc)
+        except Exception as exc:
+            return False, f"ошибка распаковки: {exc}"
+
+        if cur_tg_id is not None:
+            setattr(loader, "_PYPY_ACTIVE_TG_ID", int(cur_tg_id))
+        try:
+            await self._panel_load_module_silent(loader_mod, shim, fallback_msg=fallback_msg)
+        finally:
+            if hasattr(loader, "_PYPY_ACTIVE_TG_ID"):
+                delattr(loader, "_PYPY_ACTIVE_TG_ID")
+        with contextlib.suppress(Exception):
+            _record_installed_module(
+                manifest,
+                package,
+                digest,
+                sig_result,
+                source_url=source_url,
+                event_name=event_name,
+            )
+        with contextlib.suppress(Exception):
+            _cleanup_orphans(keep={package}, grace=AUTO_CLEAN_GRACE)
+        return True, f"{manifest['name']} установлен"
+
+    def _panel_render_current(self) -> _Markup:
+        win = self._get_win()
+        state = _load_state()
+        installed = _get_installed_panel_items(state)
+        cat_items = win.get("catalog_items") or []
+        if not cat_items:
+            cache = state.get("catalog_cache") or {}
+            for rurl in state.get("catalog_repos") or []:
+                rec = cache.get(rurl)
+                if isinstance(rec, dict) and isinstance(rec.get("items"), list):
+                    cat_items.extend(rec["items"])
+            win["catalog_items"] = cat_items
+
+        view = win.get("view", "modules")
+        status_text = str(win.get("status") or "")
+        busy = bool(win.get("busy"))
+
+        if view == "mod_detail":
+            mid = win.get("selected_mod_id", "")
+            found = next((i for i in installed if i["id"] == mid), None)
+            if found is not None:
+                return _render_panel_mod_detail(
+                    state,
+                    found,
+                    status_text=status_text,
+                    confirm_purge=bool(win.get("confirm_purge")),
+                )
+            win["view"] = "modules"
+
+        if view == "cat_detail":
+            cid = win.get("selected_cat_id", "")
+            found = next((i for i in cat_items if i["id"] == cid), None)
+            if found is not None:
+                is_inst = any(
+                    m["class"].lower() == found["class"].lower() for m in installed
+                )
+                return _render_panel_cat_detail(
+                    state,
+                    found,
+                    is_inst,
+                    status_text=status_text,
+                    audit_text=str(win.get("audit") or ""),
+                    busy=busy,
+                )
+            win["view"] = "catalog"
+
+        if view == "catalog":
+            return _render_panel_catalog(
+                state,
+                cat_items,
+                installed,
+                page=int(win.get("cat_page") or 0),
+                status_text=status_text,
+                busy=busy,
+            )
+
+        if view == "repos":
+            return _render_panel_repos(state, status_text=status_text)
+
+        if view == "log":
+            return _render_panel_log(state, len(installed), len(cat_items))
+
+        if view == "settings":
+            return _render_panel_settings(
+                state, len(installed), len(cat_items), status_text=status_text
+            )
+
+        return _render_panel_modules(
+            state,
+            installed,
+            len(cat_items),
+            page=int(win.get("mod_page") or 0),
+            status_text=status_text,
+            busy=busy,
+        )
+
+    async def _panel_show(self, view: str | None = None):
+        win = self._get_win()
+        if view is not None:
+            win["view"] = view
+        form = win.get("form")
+        if form is None:
+            return
+        page = self._panel_render_current()
+        await form.edit(rich_message=page)
+
+    async def _open_panel(self, message: Message, initial_view: str = "modules") -> bool:
+        inline_mgr = getattr(self, "inline", None)
+        if inline_mgr is None or not hasattr(inline_mgr, "form"):
+            return False
+        await self._release_panel_form()
+        win = self._new_panel_win()
+        win["view"] = initial_view
+        win["origin_msg"] = message
+        self._panel_win = win
+        try:
+            win["form"] = await inline_mgr.form(
+                "",
+                message,
+                reply_markup=[
+                    [
+                        {
+                            "text": PANEL_HIDDEN_BTN,
+                            "input": "Вставь ссылку на GitHub-репо или прямой URL (.pypy/.py)",
+                            "handler": self._panel_input_install,
+                            "_switch_query": PANEL_QUERY_INSTALL,
+                        }
+                    ],
+                    [
+                        {
+                            "text": PANEL_HIDDEN_BTN,
+                            "input": "Вставь ссылку на GitHub-репозиторий (owner/repo или https://github.com/...)",
+                            "handler": self._panel_input_repo,
+                            "_switch_query": PANEL_QUERY_REPO,
+                        }
+                    ],
+                ],
+                rich_message="<aside><b>PypyHub</b><br/><i>Загружаю панель...</i></aside>",
+                ttl=PANEL_FORM_LIFETIME,
+                silent=True,
+            )
+            await asyncio.sleep(PANEL_SETTLE_DELAY)
+            return True
+        except Exception as exc:
+            logger.warning("PypyHub rich_message unavailable: %s", exc)
+            self._panel_win = self._new_panel_win()
+            return False
+
+    async def _panel_input_install(self, call, value: str):
+        win = self._get_win()
+        if win.get("busy"):
+            return "⏳ Подожди завершения текущей операции"
+        urls = _extract_urls_from_text(value or "")
+        if not urls:
+            # Поддержка короткого owner/repo
+            raw = (value or "").strip()
+            if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw):
+                urls = [f"https://github.com/{raw}"]
+            else:
+                return "❌ Вставь http/https ссылку или owner/repo"
+        loader_mod = self.lookup("LoaderMod")
+        if not loader_mod:
+            return "❌ Не найден LoaderMod"
+        url = urls[0]
+        win["busy"] = True
+        win["status"] = f"⏳ Скачиваю {url}..."
+        with contextlib.suppress(Exception):
+            await self._panel_show("modules")
+        try:
+            resolved = await asyncio.to_thread(_resolve_smart_url_sync, url)
+            raw_bytes = await asyncio.to_thread(_download_url_sync, resolved)
+            saved_source = url if _is_dynamic_repo_url(url) else resolved
+            ok, msg = await self._panel_install_raw(
+                raw_bytes,
+                loader_mod,
+                source_url=saved_source,
+                fallback_msg=win.get("origin_msg"),
+            )
+            win["status"] = f"✅ {msg}" if ok else f"❌ {msg}"
+        except Exception as exc:
+            win["status"] = f"❌ {exc}"
+        finally:
+            win["busy"] = False
+            with contextlib.suppress(Exception):
+                await self._panel_show("modules")
+        return None
+
+    async def _panel_input_repo(self, call, value: str):
+        win = self._get_win()
+        if win.get("busy"):
+            return "⏳ Подожди завершения текущей операции"
+        try:
+            repo_url = _normalize_catalog_repo_url(value or "")
+        except ValueError as exc:
+            return f"❌ {exc}"
+        state = _load_state()
+        repos = state.setdefault("catalog_repos", [])
+        if repo_url not in repos:
+            repos.append(repo_url)
+            _append_history(state, "hub_add", repo_url, "витрина")
+            _save_state(state)
+        win["busy"] = True
+        win["status"] = f"⏳ Сканирую {repo_url}..."
+        with contextlib.suppress(Exception):
+            await self._panel_show("catalog")
+        try:
+            items, errs = await asyncio.to_thread(_refresh_catalog_sync, state, force=True)
+            win["catalog_items"] = items
+            win["status"] = (
+                f"✅ Подключён {repo_url}"
+                if not errs
+                else f"⚠️ Обновлено с ошибками ({len(errs)})"
+            )
+        except Exception as exc:
+            win["status"] = f"❌ {exc}"
+        finally:
+            win["busy"] = False
+            with contextlib.suppress(Exception):
+                await self._panel_show("catalog")
+        return None
+
+    @loader.command(
+        alias="pyp",
+        ru_doc="| Открыть интерактивную Rich-панель управления модулями и Витрину PypyHub",
+    )
+    async def pypypanel(self, message: Message):
+        """Open the interactive PypyHub Rich Message dashboard"""
+        opened = await self._open_panel(message, initial_view="modules")
+        if not opened:
+            await self.pypystatus(message)
+            return
+        await self._panel_show("modules")
+
+    @loader.command(
+        alias="pyhub",
+        ru_doc="[add|del <repo_url>] | Открыть Витрину модулей PypyHub или управлять репозиториями",
+    )
+    async def pypyhub(self, message: Message):
+        """[add|del <repo_url>] | Open the PypyHub Showcase or manage catalog repositories"""
+        args = utils.get_args_raw(message).strip().split()
+        if len(args) >= 2 and args[0].lower() in {"add", "del", "rm", "remove"}:
+            action = args[0].lower()
+            try:
+                repo_url = _normalize_catalog_repo_url(args[1])
+            except ValueError as exc:
+                await utils.answer(
+                    message,
+                    f"❌ <b>Неверная ссылка:</b> <code>{utils.escape_html(str(exc))}</code>",
+                )
+                return
+            state = _load_state()
+            repos = state.setdefault("catalog_repos", [])
+            if action == "add":
+                if repo_url not in repos:
+                    repos.append(repo_url)
+                _append_history(state, "hub_add", repo_url, "витрина")
+                _save_state(state)
+                items, errs = await asyncio.to_thread(_refresh_catalog_sync, state, force=True)
+                await utils.answer(
+                    message,
+                    f"✅ <b>Репозиторий добавлен в Витрину:</b> <code>{utils.escape_html(repo_url)}</code>\n"
+                    f"• Найдено модулей в витрине: <b>{len(items)}</b>"
+                    + (f"\n⚠️ Предупреждений: {len(errs)}" if errs else ""),
+                )
+                return
+            if repo_url in repos:
+                repos.remove(repo_url)
+                state.get("catalog_cache", {}).pop(repo_url, None)
+                _append_history(state, "hub_del", repo_url, "витрина")
+                _save_state(state)
+                await utils.answer(
+                    message,
+                    f"🗑 <b>Убран из Витрины:</b> <code>{utils.escape_html(repo_url)}</code>",
+                )
+            else:
+                await utils.answer(
+                    message,
+                    f"❌ <code>{utils.escape_html(repo_url)}</code> нет в списке Витрины.",
+                )
+            return
+
+        opened = await self._open_panel(message, initial_view="catalog")
+        if not opened:
+            state = _load_state()
+            items, _ = await asyncio.to_thread(_refresh_catalog_sync, state, force=False)
+            lines = [f"🛍 <b>Витрина PypyHub ({len(items)}):</b>"]
+            for it in items[:15]:
+                lines.append(
+                    f"• <b>{utils.escape_html(it['name'])}</b> — "
+                    f"<code>.dlm {utils.escape_html(it['install_url'])}</code>"
+                )
+            await utils.answer(message, "\n".join(lines))
+            return
+
+        win = self._get_win()
+        state = _load_state()
+        win["busy"] = True
+        win["status"] = "⏳ Загружаю витрину..."
+        await self._panel_show("catalog")
+        items, errs = await asyncio.to_thread(_refresh_catalog_sync, state, force=False)
+        win["catalog_items"] = items
+        win["busy"] = False
+        win["status"] = f"⚠️ Ошибок репо: {len(errs)}" if errs else ""
+        await self._panel_show("catalog")
+
+    @_panel_callback_decorator()
+    async def pypy_panel_callback(self, call):
+        data = str(getattr(call, "data", "") or "")
+        if not data.startswith("pypyui_"):
+            return
+        toast = await self._handle_panel_action(data)
+        with contextlib.suppress(Exception):
+            if toast is not None:
+                await call.answer(toast)
+            else:
+                await call.answer()
+
+    async def _handle_panel_action(self, data: str) -> str | None:
+        win = self._get_win()
+        if data == "pypyui_noop":
+            return None
+
+        if data == "pypyui_close":
+            form = win.get("form")
+            await self._release_panel_form()
+            if form is not None:
+                with contextlib.suppress(Exception):
+                    await form.delete()
+            return "Закрыто"
+
+        if win.get("busy"):
+            return "⏳ Операция выполняется..."
+
+        if data == "pypyui_tab_modules":
+            win["status"] = ""
+            win["confirm_purge"] = False
+            await self._panel_show("modules")
+            return None
+
+        if data == "pypyui_tab_catalog":
+            win["status"] = ""
+            win["audit"] = ""
+            state = _load_state()
+            if not win.get("catalog_items"):
+                win["busy"] = True
+                win["status"] = "⏳ Загружаю витрину..."
+                await self._panel_show("catalog")
+                items, errs = await asyncio.to_thread(_refresh_catalog_sync, state, force=False)
+                win["catalog_items"] = items
+                win["busy"] = False
+                win["status"] = f"⚠️ Ошибок репо: {len(errs)}" if errs else ""
+            await self._panel_show("catalog")
+            return None
+
+        if data == "pypyui_tab_repos":
+            win["status"] = ""
+            await self._panel_show("repos")
+            return None
+
+        if data == "pypyui_tab_log":
+            win["status"] = ""
+            await self._panel_show("log")
+            return None
+
+        if data == "pypyui_tab_settings":
+            win["status"] = ""
+            await self._panel_show("settings")
+            return None
+
+        if data.startswith("pypyui_mp_"):
+            with contextlib.suppress(ValueError):
+                win["mod_page"] = max(0, int(data[len("pypyui_mp_") :]))
+            await self._panel_show("modules")
+            return None
+
+        if data.startswith("pypyui_cp_"):
+            with contextlib.suppress(ValueError):
+                win["cat_page"] = max(0, int(data[len("pypyui_cp_") :]))
+            await self._panel_show("catalog")
+            return None
+
+        if data == "pypyui_catrefresh":
+            state = _load_state()
+            win["busy"] = True
+            win["status"] = "⏳ Обновляю витрину..."
+            await self._panel_show("catalog")
+            items, errs = await asyncio.to_thread(_refresh_catalog_sync, state, force=True)
+            win["catalog_items"] = items
+            win["busy"] = False
+            win["status"] = (
+                f"✅ Обновлено: {len(items)} модулей"
+                if not errs
+                else f"⚠️ Модулей: {len(items)}, ошибок: {len(errs)}"
+            )
+            await self._panel_show("catalog")
+            return "Витрина обновлена"
+
+        if data.startswith("pypyui_rdel_"):
+            rid = data[len("pypyui_rdel_") :]
+            state = _load_state()
+            repos = state.get("catalog_repos") or []
+            target_r = next((r for r in repos if _short_id(r) == rid), None)
+            if target_r:
+                repos.remove(target_r)
+                state.get("catalog_cache", {}).pop(target_r, None)
+                _append_history(state, "hub_del", target_r, "витрина")
+                _save_state(state)
+                win["catalog_items"] = [
+                    it for it in (win.get("catalog_items") or []) if it.get("repo_url") != target_r
+                ]
+                win["status"] = f"🗑 Убран {target_r}"
+                await self._panel_show("repos")
+                return "Репозиторий удалён"
+            return "Не найден"
+
+        if data == "pypyui_rreset":
+            state = _load_state()
+            state["catalog_repos"] = list(DEFAULT_CATALOG_REPOS)
+            state["catalog_cache"] = {}
+            _save_state(state)
+            win["catalog_items"] = []
+            win["status"] = "↺ Восстановлены стандартные репозитории"
+            await self._panel_show("repos")
+            return "Сброшено"
+
+        if data.startswith("pypyui_m_"):
+            win["selected_mod_id"] = data[len("pypyui_m_") :]
+            win["confirm_purge"] = False
+            win["status"] = ""
+            await self._panel_show("mod_detail")
+            return None
+
+        if data.startswith("pypyui_c_"):
+            win["selected_cat_id"] = data[len("pypyui_c_") :]
+            win["status"] = ""
+            win["audit"] = ""
+            await self._panel_show("cat_detail")
+            return None
+
+        if data.startswith("pypyui_ca_"):
+            cid = data[len("pypyui_ca_") :]
+            item = next((i for i in (win.get("catalog_items") or []) if i["id"] == cid), None)
+            if not item:
+                return "Модуль не найден"
+            win["busy"] = True
+            win["status"] = f"🔎 Проверяю {item['name']} в памяти..."
+            win["audit"] = ""
+            await self._panel_show("cat_detail")
+            try:
+                resolved = await asyncio.to_thread(_resolve_smart_url_sync, item["download_url"])
+                raw = await asyncio.to_thread(_download_url_sync, resolved)
+                if zipfile.is_zipfile(io.BytesIO(raw)):
+                    info = _inspect_archive(raw)
+                    sig_st = info["signature"].get("status", "unsigned")
+                    findings = info.get("findings") or []
+                    audit_s = (
+                        f"<b>AST-чек ({_human_size(info['archive_size'])}, {len(info['files'])} ф.):</b><br/>"
+                        f"Подпись: <code>{_html_escape(sig_st)}</code><br/>"
+                        + (
+                            "⚠️ " + "; ".join(_html_escape(f) for f in findings[:4])
+                            if findings
+                            else "✅ Явных опасных вызовов не найдено"
+                        )
+                    )
+                else:
+                    audit_s = f"<b>Python-файл ({_human_size(len(raw))})</b> — готов к установке."
+                win["audit"] = audit_s
+                win["status"] = ""
+            except Exception as exc:
+                win["status"] = f"❌ Ошибка проверки: {exc}"
+            finally:
+                win["busy"] = False
+                await self._panel_show("cat_detail")
+            return "Проверка завершена"
+
+        if data.startswith("pypyui_ci_"):
+            cid = data[len("pypyui_ci_") :]
+            item = next((i for i in (win.get("catalog_items") or []) if i["id"] == cid), None)
+            if not item:
+                return "Модуль не найден"
+            loader_mod = self.lookup("LoaderMod")
+            if not loader_mod:
+                return "❌ Не найден LoaderMod"
+            win["busy"] = True
+            win["status"] = f"⏳ Устанавливаю {item['name']}..."
+            await self._panel_show("cat_detail")
+            try:
+                resolved = await asyncio.to_thread(_resolve_smart_url_sync, item["download_url"])
+                raw = await asyncio.to_thread(_download_url_sync, resolved)
+                ok, msg = await self._panel_install_raw(
+                    raw,
+                    loader_mod,
+                    source_url=item["install_url"],
+                    fallback_msg=win.get("origin_msg"),
+                )
+                win["status"] = f"✅ {msg}" if ok else f"❌ {msg}"
+            except Exception as exc:
+                win["status"] = f"❌ {exc}"
+            finally:
+                win["busy"] = False
+                await self._panel_show("cat_detail")
+            return win["status"][:180]
+
+        if data.startswith("pypyui_mpin_"):
+            mid = data[len("pypyui_mpin_") :]
+            state = _load_state()
+            item = next((i for i in _get_installed_panel_items(state) if i["id"] == mid), None)
+            if not item:
+                return "Модуль не найден"
+            cls_name = item["class"]
+            rec = state["modules"].get(cls_name)
+            if isinstance(rec, dict):
+                rec["pinned"] = not bool(rec.get("pinned"))
+                _append_history(state, "pin" if rec["pinned"] else "unpin", cls_name, "панель")
+                _save_state(state)
+                win["status"] = "📌 Заморожен" if rec["pinned"] else "📍 Разморожен"
+                await self._panel_show("mod_detail")
+                return win["status"]
+            return "Нет записи в состоянии"
+
+        if data.startswith("pypyui_mu_"):
+            mid = data[len("pypyui_mu_") :]
+            state = _load_state()
+            item = next((i for i in _get_installed_panel_items(state) if i["id"] == mid), None)
+            if not item:
+                return "Модуль не найден"
+            rec = item["rec"]
+            upd_url = rec.get("update_url")
+            if not upd_url:
+                return "Нет URL обновления"
+            loader_mod = self.lookup("LoaderMod")
+            if not loader_mod:
+                return "❌ Не найден LoaderMod"
+            win["busy"] = True
+            win["status"] = f"⏳ Проверяю обновление {item['class']}..."
+            await self._panel_show("mod_detail")
+            try:
+                resolved = await asyncio.to_thread(_resolve_smart_url_sync, upd_url)
+                raw = await asyncio.to_thread(_download_url_sync, resolved)
+                if hashlib.sha256(raw).hexdigest() == rec.get("sha256"):
+                    win["status"] = "✅ Уже актуальная версия"
+                else:
+                    ok, msg = await self._panel_install_raw(
+                        raw,
+                        loader_mod,
+                        source_url=upd_url,
+                        fallback_msg=win.get("origin_msg"),
+                        event_name="update",
+                    )
+                    win["status"] = f"🔄 {msg}" if ok else f"❌ {msg}"
+            except Exception as exc:
+                win["status"] = f"❌ {exc}"
+            finally:
+                win["busy"] = False
+                await self._panel_show("mod_detail")
+            return win["status"][:180]
+
+        if data.startswith("pypyui_mrb_"):
+            mid = data[len("pypyui_mrb_") :]
+            state = _load_state()
+            item = next((i for i in _get_installed_panel_items(state) if i["id"] == mid), None)
+            if not item:
+                return "Модуль не найден"
+            cls_name = item["class"]
+            rec = state["modules"].get(cls_name)
+            prev = rec.get("previous") if isinstance(rec, dict) else None
+            if not isinstance(prev, dict):
+                return "Нет снимка для отката"
+            prev_kid = prev.get("signature_key_id")
+            if isinstance(prev_kid, str) and prev_kid and _lookup_revoked(state, prev_kid, prev.get("signature_pubkey")):
+                win["status"] = f"⛔ Откат заблокирован: ключ {prev_kid} отозван"
+                await self._panel_show("mod_detail")
+                return "Ключ отозван"
+            prev_pkg = prev.get("package")
+            prev_entry = prev.get("entry") or "main.py"
+            prev_sha = prev.get("sha256") or ""
+            target = pathlib.Path(loader.LOADED_MODULES_DIR) / NATIVE_ROOT_NAME / str(prev_pkg)
+            if not _marker_matches(target / MARKER_NAME, prev_sha, target, prev_entry):
+                win["status"] = "❌ Папка предыдущей версии уже удалена"
+                await self._panel_show("mod_detail")
+                return "Снимок удалён"
+            loader_mod = self.lookup("LoaderMod")
+            if not loader_mod:
+                return "❌ Не найден LoaderMod"
+            manifest = {
+                "class": prev.get("class") or cls_name,
+                "name": prev.get("name") or cls_name,
+                "entry": prev_entry,
+                "metadata": list(prev.get("metadata") or []),
+                "version_repr": prev.get("version_repr"),
+            }
+            shim = _render_shim(manifest, prev_pkg)
+            await self._panel_load_module_silent(loader_mod, shim, fallback_msg=win.get("origin_msg"))
+            old_cur = {k: v for k, v in rec.items() if k != "previous"}
+            swapped = dict(prev)
+            swapped["installed_at"] = int(time.time())
+            swapped["pinned"] = bool(rec.get("pinned"))
+            swapped["previous"] = old_cur
+            state["modules"][cls_name] = swapped
+            _append_history(state, "rollback", cls_name, str(prev_pkg))
+            _save_state(state)
+            win["status"] = f"⏪ Откатил {cls_name}"
+            await self._panel_show("mod_detail")
+            return "Откат выполнен"
+
+        if data.startswith("pypyui_maskrm_"):
+            win["selected_mod_id"] = data[len("pypyui_maskrm_") :]
+            win["confirm_purge"] = True
+            win["status"] = "⚠️ Выбери режим удаления ниже"
+            await self._panel_show("mod_detail")
+            return None
+
+        if data.startswith("pypyui_mrm_") or data.startswith("pypyui_mpurge_"):
+            purge = data.startswith("pypyui_mpurge_")
+            mid = data[len("pypyui_mpurge_") :] if purge else data[len("pypyui_mrm_") :]
+            state = _load_state()
+            item = next((i for i in _get_installed_panel_items(state) if i["id"] == mid), None)
+            if not item:
+                return "Модуль не найден"
+            cls_name = item["class"]
+            rec = item["rec"]
+            pkg_names = {p for p in (rec.get("package"), (rec.get("previous") or {}).get("package")) if isinstance(p, str)}
+            loader_mod = self.lookup("LoaderMod")
+            if loader_mod is not None and callable(getattr(loader_mod, "unload_module", None)):
+                with contextlib.suppress(Exception):
+                    r = loader_mod.unload_module(cls_name)
+                    if asyncio.iscoroutine(r):
+                        await r
+            modules_dir = pathlib.Path(loader.LOADED_MODULES_DIR)
+            if modules_dir.is_dir():
+                for shim_path in modules_dir.glob("*.py"):
+                    try:
+                        txt = shim_path.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    if (cls_name in _CLASS_REF_RE.findall(txt) and _PACKAGE_REF_RE.findall(txt)) or any(
+                        p in pkg_names for p in _PACKAGE_REF_RE.findall(txt)
+                    ):
+                        with contextlib.suppress(OSError):
+                            shim_path.unlink()
+            for pkg in pkg_names:
+                pdir = modules_dir / NATIVE_ROOT_NAME / pkg
+                if pdir.is_dir() and not pdir.is_symlink():
+                    shutil.rmtree(pdir, ignore_errors=True)
+            if purge:
+                ddir = modules_dir / NATIVE_DATA_ROOT_NAME / cls_name
+                if ddir.is_dir() and not ddir.is_symlink():
+                    shutil.rmtree(ddir, ignore_errors=True)
+            state["modules"].pop(cls_name, None)
+            state.get("notify_seen_hashes", {}).pop(cls_name, None)
+            _append_history(state, "remove", cls_name, "purge" if purge else "keep data")
+            _save_state(state)
+            win["confirm_purge"] = False
+            win["status"] = f"🗑 Удалён {cls_name}" + (" (+DATA)" if purge else "")
+            await self._panel_show("modules")
+            return win["status"]
+
+        if data == "pypyui_updall":
+            loader_mod = self.lookup("LoaderMod")
+            if not loader_mod:
+                return "❌ Не найден LoaderMod"
+            state = _load_state()
+            installed = _get_installed_panel_items(state)
+            cands = [i for i in installed if i["rec"].get("update_url") and not i["rec"].get("pinned")]
+            if not cands:
+                return "Нет модулей с update_url"
+            win["busy"] = True
+            win["status"] = f"⏳ Проверяю {len(cands)} модулей..."
+            await self._panel_show("modules")
+            upd_cnt = 0
+            err_cnt = 0
+            try:
+                for it in cands:
+                    u = it["rec"]["update_url"]
+                    try:
+                        res_u = await asyncio.to_thread(_resolve_smart_url_sync, u)
+                        raw = await asyncio.to_thread(_download_url_sync, res_u)
+                        if raw and hashlib.sha256(raw).hexdigest() != it["rec"].get("sha256"):
+                            ok, _ = await self._panel_install_raw(
+                                raw,
+                                loader_mod,
+                                source_url=u,
+                                fallback_msg=win.get("origin_msg"),
+                                event_name="update",
+                            )
+                            if ok:
+                                upd_cnt += 1
+                            else:
+                                err_cnt += 1
+                    except Exception:
+                        err_cnt += 1
+                win["status"] = f"🔄 Обновлено: {upd_cnt}, ошибок: {err_cnt}"
+            finally:
+                win["busy"] = False
+                await self._panel_show("modules")
+            return win["status"]
+
+        if data == "pypyui_clean":
+            removed = _cleanup_orphans()
+            if removed is None:
+                win["status"] = "⚠️ Чистка пропущена (проверь рабочую папку)"
+            elif not removed:
+                win["status"] = "✨ Чистить нечего"
+            else:
+                win["status"] = f"🧹 Удалено папок: {len(removed)}"
+            await self._panel_show()
+            return win["status"]
+
+        if data == "pypyui_sync_rev":
+            state = _load_state()
+            if not state.get("revocation_sources"):
+                return "Списки отзыва не настроены"
+            win["busy"] = True
+            win["status"] = "⏳ Синхронизирую списки отзыва..."
+            await self._panel_show("settings")
+            rep = await asyncio.to_thread(_sync_revocation_sources_sync, state, True)
+            if rep.get("changed"):
+                _save_state(state)
+            win["busy"] = False
+            win["status"] = f"🔄 Проверено: {rep['checked']}, применено: {rep['applied']}"
+            await self._panel_show("settings")
+            return win["status"]
+
+        if data == "pypyui_t_strict":
+            state = _load_state()
+            state["strict_signatures"] = not bool(state.get("strict_signatures"))
+            _save_state(state)
+            await self._panel_show("settings")
+            return "Strict: ВКЛ" if state["strict_signatures"] else "Strict: ВЫКЛ"
+
+        if data == "pypyui_t_notify":
+            state = _load_state()
+            state["notify_enabled"] = not bool(state.get("notify_enabled"))
+            _save_state(state)
+            task = getattr(self, "_notify_task", None)
+            if state["notify_enabled"]:
+                if task is None or task.done():
+                    self._notify_task = asyncio.create_task(self._notify_loop())
+            elif task is not None and not task.done():
+                task.cancel()
+            await self._panel_show("settings")
+            return "Уведомления: ВКЛ" if state["notify_enabled"] else "Уведомления: ВЫКЛ"
+
+        if data == "pypyui_t_banners":
+            state = _load_state()
+            state["ui_show_banners"] = not bool(state.get("ui_show_banners", True))
+            _save_state(state)
+            await self._panel_show("settings")
+            return "Баннеры: ВКЛ" if state["ui_show_banners"] else "Баннеры: ВЫКЛ"
+
+        if data == "pypyui_t_emoji":
+            state = _load_state()
+            state["ui_use_tg_emoji"] = not bool(state.get("ui_use_tg_emoji", True))
+            _save_state(state)
+            await self._panel_show("settings")
+            return "TG-эмодзи: ВКЛ" if state["ui_use_tg_emoji"] else "TG-эмодзи: ВЫКЛ"
+
+        return None
+
+
+    @loader.command(
+        ru_doc="[файл или url] | Проверить .py / .pypy / .png на скрытые вотермарки (Zero-Width и PNG LSB)"
+    )
+    async def pypywm(self, message: Message):
+        """[file or url] | Developer watermark forensics (Zero-Width Unicode & PNG LSB)"""
+        url = utils.get_args_raw(message).strip()
+        raw: bytes | None = None
+        fname = "file"
+
+        if url:
+            try:
+                _validate_http_url(url)
+            except ValueError as exc:
+                await utils.answer(
+                    message,
+                    self.strings["download_failed"].format(utils.escape_html(str(exc))),
+                )
+                return
+            await utils.answer(message, self.strings["downloading_url"])
+            try:
+                resolved = await asyncio.to_thread(_resolve_smart_url_sync, url)
+                raw = await asyncio.to_thread(_download_url_sync, resolved)
+                fname = resolved.rsplit("/", 1)[-1] or "file"
+            except Exception as exc:
+                await utils.answer(
+                    message,
+                    self.strings["download_failed"].format(utils.escape_html(str(exc))),
+                )
+                return
+        else:
+            target = message if message.file else (await message.get_reply_message())
+            if target is None or target.media is None:
+                await utils.answer(
+                    message,
+                    "❌ Ответь командой <code>.pypywm</code> на .py / .pypy / .png или передай URL.",
+                )
+                return
+            try:
+                _check_telegram_file_size(target)
+            except ArchiveRejected as exc:
+                await utils.answer(
+                    message,
+                    self.strings["rejected"].format(utils.escape_html(str(exc))),
+                )
+                return
+            fname = str(getattr(getattr(target, "file", None), "name", None) or "file")
+            raw = await target.download_media(bytes)
+
+        if not raw:
+            await utils.answer(message, self.strings["empty_file"])
+            return
+
+        state = _load_state()
+        trusted = state.get("trusted_keys", {})
+        zw_hits: list[tuple[str, dict]] = []
+        png_hits: list[tuple[str, dict]] = []
+
+        if zipfile.is_zipfile(io.BytesIO(raw)):
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                for info in zf.infolist():
+                    if info.is_dir() or info.filename == NATIVE_MANIFEST_NAME:
+                        continue
+                    if info.filename.endswith(".py") and info.file_size <= MAX_TEXT_VIEW_BYTES:
+                        txt = zf.read(info.filename).decode("utf-8-sig", errors="replace")
+                        for h in _scan_zw_watermarks(txt, trusted):
+                            zw_hits.append((info.filename, h))
+                    elif info.filename.lower().endswith(".png") and info.file_size <= MAX_BANNER_BYTES:
+                        h = _scan_png_lsb_watermark(zf.read(info.filename), trusted)
+                        if h:
+                            png_hits.append((info.filename, h))
+        elif raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            h = _scan_png_lsb_watermark(raw, trusted)
+            if h:
+                png_hits.append((fname, h))
+        else:
+            txt = raw.decode("utf-8-sig", errors="replace")
+            for h in _scan_zw_watermarks(txt, trusted):
+                zw_hits.append((fname, h))
+            m_pay = re.search(r'_PYPY_PAYLOAD\s*=\s*"""([\s\S]*?)"""', txt)
+            if m_pay:
+                with contextlib.suppress(Exception):
+                    zb = base64.b64decode(m_pay.group(1), validate=False)
+                    if zipfile.is_zipfile(io.BytesIO(zb)):
+                        with zipfile.ZipFile(io.BytesIO(zb)) as zf:
+                            for info in zf.infolist():
+                                if info.is_dir():
+                                    continue
+                                if info.filename.endswith(".py") and info.file_size <= MAX_TEXT_VIEW_BYTES:
+                                    t2 = zf.read(info.filename).decode("utf-8-sig", errors="replace")
+                                    for h in _scan_zw_watermarks(t2, trusted):
+                                        zw_hits.append((info.filename, h))
+                                elif info.filename.lower().endswith(".png") and info.file_size <= MAX_BANNER_BYTES:
+                                    h = _scan_png_lsb_watermark(zf.read(info.filename), trusted)
+                                    if h:
+                                        png_hits.append((info.filename, h))
+
+        lines = [f"🕵️ <b>Проверка вотермарок:</b> <code>{utils.escape_html(fname)}</code>"]
+        if zw_hits:
+            lines.append(f"\n<b>[Слой 1] Zero-Width Unicode ({len(zw_hits)}):</b>")
+            for fn, h in zw_hits[:10]:
+                v_s = "✅ Ed25519" if h.get("verified") is True else ("⚠️ не в trusted" if h.get("signed") else "хеш")
+                lines.append(
+                    f"• <code>{utils.escape_html(fn)}</code>: "
+                    f"<b>{utils.escape_html(h['author'])}</b> / "
+                    f"<code>{utils.escape_html(h['module'])}</code> ({utils.escape_html(h['date'])}, {v_s})"
+                )
+        else:
+            lines.append("\n<b>[Слой 1] Zero-Width:</b> не найдено")
+
+        if png_hits:
+            lines.append(f"\n<b>[Слой 2] PNG LSB стеганография ({len(png_hits)}):</b>")
+            for fn, h in png_hits[:10]:
+                v_s = "✅ Ed25519" if h.get("verified") is True else ("⚠️ не в trusted" if h.get("signed") else "хеш")
+                lines.append(
+                    f"• <code>{utils.escape_html(fn)}</code>: "
+                    f"<b>{utils.escape_html(h['author'])}</b> / "
+                    f"<code>{utils.escape_html(h['module'])}</code> ({utils.escape_html(h['date'])}, {v_s})"
+                )
+        else:
+            lines.append("\n<b>[Слой 2] PNG LSB:</b> не найдено")
+
+        if not zw_hits and not png_hits:
+            lines.append(
+                "\n<i>Для AST-сравнения (Слой 3) используй в Termux:</i>\n"
+                "<code>pypy_build.py check-wm &lt;файл&gt; --ref &lt;оригинал_или_.fp.json&gt;</code>"
+            )
+        await utils.answer(message, "\n".join(lines))

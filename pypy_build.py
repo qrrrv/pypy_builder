@@ -56,7 +56,7 @@ import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.9.5"
+TOOL_VERSION = "0.9.6"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
@@ -3292,6 +3292,16 @@ def build(
     files = _collect_files(root, entry_path, single_file, output_path)
     if entry_path.name not in files:
         raise BuildError(f"Входной файл {entry_path.name} не попал в архив")
+    if "permissions.json" in files:
+        known = {"profiles", "messages", "storage", "network", "media", "secrets", "system"}
+        try:
+            if len(files["permissions.json"]) > 4096:
+                raise ValueError
+            permissions = json.loads(files["permissions.json"])
+            if not isinstance(permissions, list) or not all(isinstance(v, str) and v in known for v in permissions):
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise BuildError("permissions.json — JSON-список до 4 КБ. Допустимы " + ", ".join(sorted(known)))
     _expand_libraries(files)
     if embed_assets:
         try:

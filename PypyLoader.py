@@ -1,13 +1,13 @@
 # meta developer: @JavaScript_XD
 # scope: heroku_min 2.2.0
 
-"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.7.5 / PypyBuilder v0.9.5).
+"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.7.6 / PypyBuilder v0.9.6).
 
 Модуль-расширение загрузчика. Перехватывает .lm и .dlm, обучая их ставить
 настоящие zip-архивы .pypy (с исходниками, ассетами и libs/) из файлов, прямых URL
 и обычных ссылок на GitHub-репозитории (https://github.com/user/repo).
 
-Возможности v1.7.5:
+Возможности v1.7.6:
   • .pypydoctor <путь> для диагностики и .pypybuild для сборки локального проекта.
   • интерактивная Rich Message панель и Витрина модулей PypyHub (.pypypanel / .pyp / .pypyhub / .pyhub):
   • постоянная папка данных loaded_modules/_pypy_data/<ClassName>/
@@ -192,7 +192,7 @@ _META_UPDATE_URL_RE = re.compile(
 )
 _URL_FIND_RE = re.compile(r"https?://[^\s<>\"']+")
 
-__version__ = (1, 7, 5)
+__version__ = (1, 7, 6)
 
 
 class ArchiveRejected(ValueError):
@@ -1366,6 +1366,7 @@ def _record_installed_module(
         "webapp": manifest.get("webapp"),
         "killed": False,
         "pinned": pinned,
+        "permissions": sig_result.get("permissions", []),
         "signature_status": sig_result.get("status", "unsigned"),
         "signature_owner": sig_result.get("owner"),
         "signature_key_id": sig_result.get("key_id"),
@@ -2193,6 +2194,91 @@ def _audit_python_source(filename: str, source: str) -> tuple[list[str], list[st
     return commands, findings
 
 
+_PERMISSION_NAMES = {
+    "profiles": "профили Telegram", "messages": "чтение сообщений",
+    "storage": "хранение данных", "network": "сеть", "media": "загрузка медиа",
+    "secrets": "настройки API", "system": "системные операции",
+    "opaque": "закрытый или непроверенный код",
+}
+
+
+def _permission_report(raw, manifest):
+    declared, observed = set(), set()
+    if manifest.get("protected"):
+        observed.add("opaque")
+    if manifest.get("webapp"):
+        observed.add("network")
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            _check_limits(len(raw), z)
+            if "permissions.json" in z.namelist():
+                if z.getinfo("permissions.json").file_size > 4096 or z.namelist().count("permissions.json") != 1:
+                    raise ValueError
+                items = json.loads(z.read("permissions.json"))
+                if not isinstance(items, list) or not all(isinstance(k, str) and k in _PERMISSION_NAMES
+                                                         and k != "opaque" for k in items):
+                    raise ValueError
+                declared.update(items)
+            budget = 4 * 1024 * 1024
+            for entry in z.infolist():
+                if not entry.filename.endswith(".py"):
+                    continue
+                if entry.file_size > min(budget, 512 * 1024):
+                    observed.add("opaque")
+                    continue
+                budget -= entry.file_size
+                try:
+                    tree = ast.parse(z.read(entry), filename=entry.filename)
+                except (ValueError, SyntaxError, RecursionError):
+                    observed.add("opaque")
+                    continue
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.Import, ast.ImportFrom)):
+                        mods = [node.module or ""] if isinstance(node, ast.ImportFrom) else [n.name for n in node.names]
+                        roots = {mod.split(".")[0] for mod in mods}
+                        if roots & {"requests", "aiohttp", "urllib", "httpx", "socket", "http", "websockets"}:
+                            observed.add("network")
+                        if roots & {"subprocess", "ctypes"}:
+                            observed.add("system")
+                    if not isinstance(node, ast.Call):
+                        continue
+                    call = _call_name(node.func) or ""
+                    func = call.split(".")[-1]
+                    if func in {"get_entity", "get_user", "get_permissions", "get_participants", "GetFullUserRequest"}:
+                        observed.add("profiles")
+                    if func in {"iter_messages", "get_messages", "get_reply_message", "iter_dialogs"}:
+                        observed.add("messages")
+                    if func in {"download_media", "download_profile_photo", "download_file"}:
+                        observed.add("media")
+                    if func in {"eval", "exec", "system", "popen", "Popen", "__import__"}:
+                        observed.add("system")
+                    if "secrets." in call or (func == "Hidden" and entry.filename != "sdk.py"):
+                        observed.add("secrets")
+                    if any(s in call for s in ("storage.", "sqlite3.", "db.")) or func in {"write_bytes", "write_text"}:
+                        observed.add("storage")
+                    if func in {"send_file", "respond", "reply", "send_message"} and any(
+                        isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith(("http://", "https://"))
+                        for n in ast.walk(node)
+                    ):
+                        observed.add("media")
+    except (ValueError, RecursionError, RuntimeError, zipfile.BadZipFile, OSError) as exc:
+        raise ArchiveRejected("не удалось прочитать паспорт или код архива") from exc
+    return declared, observed
+
+
+def _passport_text(manifest, sig, declared, observed, previous=None):
+    def labels(items):
+        return ", ".join(_PERMISSION_NAMES[k] for k in sorted(items)) or "нет"
+    owner = sig.get("owner") or next((s.split(":", 1)[1] for s in manifest.get("metadata", [])
+                                       if s.lower().startswith("# meta developer:")), "не указан")
+    lines = [f"Паспорт {manifest['class']} · {str(manifest.get('version_repr') or '')[:60]}",
+             f"Автор {str(owner).strip()[:80]} · подпись {sig.get('status', 'unsigned')}",
+             "Заявлено — " + labels(declared), "Видно при проверке — " + labels(observed)]
+    if previous:
+        lines.append("Новые права — " + labels((declared | observed) - set(previous.get("permissions") or [])))
+    return "\n".join(lines + ["Статическая проверка может пропустить действия. Модуль выполняется в Heroku."])
+
+
 def _inspect_archive(raw: bytes) -> dict:
     manifest = _parse_manifest(raw)
     sig_result = _verify_archive_signature(raw, manifest)
@@ -2240,6 +2326,7 @@ def _inspect_archive(raw: bytes) -> dict:
         "protected": manifest.get("protected"),
         "signature": sig_result,
         "sha256": digest,
+        "permissions": _permission_report(raw, manifest),
         "archive_size": len(raw),
         "unpacked_size": total_unpacked,
         "files": sorted(files, key=lambda item: item[0]),
@@ -4818,7 +4905,7 @@ def _panel_callback_decorator():
 
 @loader.tds
 class PypyLoader(loader.Module):
-    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.7.5)"""
+    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.7.6)"""
 
     strings = {
         "name": "PypyLoader",
@@ -5130,7 +5217,7 @@ class PypyLoader(loader.Module):
                 if ok:
                     installed.append(resolved.rsplit("/", 1)[-1] or resolved)
                 else:
-                    failed.append(f"{url}: отклонён")
+                    failed.append(f"{url}: не установлен. Проверь .pypypass")
             except Exception as exc:
                 failed.append(f"{url}: {exc}")
 
@@ -5165,6 +5252,89 @@ class PypyLoader(loader.Module):
             return False
         return True  # Старые загрузчики могут возвращать None.
 
+    def _pending_passports(self):
+        items = self.__dict__.setdefault("_passports", {})
+        for key in list(items):
+            if time.monotonic() >= items[key]["until"]:
+                items.pop(key)
+        return items
+
+    async def _review_install(self, raw, manifest, sig, state, source_url, event, approved=None):
+        declared, observed = await asyncio.to_thread(_permission_report, raw, manifest)
+        permissions = declared | observed
+        sig["permissions"] = sorted(permissions)
+        old = state["modules"].get(manifest["class"]) or {}
+        digest = hashlib.sha256(raw).hexdigest()
+        report = _passport_text(manifest, sig, declared, observed, old)
+        changes = permissions - set(old.get("permissions") or [])
+        changed_author = old and old.get("signature_key_id") != sig.get("key_id")
+        if old.get("signature_status") == "trusted" and sig.get("status") != "trusted":
+            raise ArchiveRejected("Установлен доверенный модуль. Новая подпись не доверена.")
+        ask = (declared or permissions - {"storage"} or changed_author or (old and changes))
+        if approved is not None:
+            if approved != (digest, old.get("sha256")):
+                raise ArchiveRejected("Версия изменилась. Повтори установку и проверь паспорт.")
+            return report, None
+        if not ask or old.get("sha256") == digest:
+            return report, None
+        queue = self._pending_passports()
+        while len(queue) >= 8 or sum(len(i["raw"]) for i in queue.values()) + len(raw) > 48 * 1024 * 1024:
+            queue.pop(next(iter(queue)))
+        key = secrets.token_hex(5)
+        prefix = self.get_prefix() if hasattr(self, "get_prefix") else "."
+        prompt = (report + f"\nSHA-256 {digest}\nНа решение 5 минут.\n"
+                  f"{prefix}pypypass install {key}\n{prefix}pypypass cancel {key}")
+        queue[key] = dict(raw=raw, source=source_url, event=event, prompt=prompt,
+                          approval=(digest, old.get("sha256")), until=time.monotonic() + 300)
+        return prompt, key
+
+    async def _show_passport(self, message, prompt, key):
+        if getattr(getattr(self, "inline", None), "init_complete", False):
+            rows = [[{"text": text, "callback": self._passport_click, "args": (action, key)}
+                     for text, action in (("Установить", "install"), ("Отмена", "cancel"))]]
+            try:
+                return await utils.answer(message, _html_escape(prompt), reply_markup=rows)
+            except Exception:
+                logger.debug("PypyLoader: inline passport unavailable", exc_info=True)
+        return await utils.answer(message, _html_escape(prompt))
+
+    async def _passport_click(self, call, action, key):
+        owner = getattr(getattr(self, "client", None), "tg_id", None)
+        if not owner or getattr(getattr(call, "from_user", None), "id", None) != owner:
+            return await call.answer("Только владелец")
+        await call.answer()
+        await self._passport_action(call, [action, key])
+
+    @loader.command(ru_doc="[код | install код | cancel код] | Паспорта ожидающих установок")
+    async def pypypass(self, message: Message):
+        """Review, approve or cancel a pending native installation."""
+        owner = getattr(getattr(self, "client", None), "tg_id", None)
+        if owner and getattr(message, "sender_id", owner) != owner:
+            return
+        return await self._passport_action(message, utils.get_args_raw(message).split())
+
+    async def _passport_action(self, message, args):
+        queue = self._pending_passports()
+        if not args:
+            text = "\n".join(f"{key} · {item['prompt'].splitlines()[0]}" for key, item in queue.items())
+            return await utils.answer(message, _html_escape(text or "Нет ожидающих установок"))
+        key = args[-1]
+        item = queue.get(key)
+        if not item:
+            return await utils.answer(message, "Заявка отсутствует или истекла. Повтори установку.")
+        if args == [key]:
+            return await self._show_passport(message, item["prompt"], key)
+        if args == ["cancel", key]:
+            queue.pop(key)
+            return await utils.answer(message, "Установка отменена.")
+        if args != ["install", key]:
+            return await utils.answer(message, "Укажи install или cancel и код заявки.")
+        queue.pop(key)
+        ok = await self._install_archive(item["raw"], message, source_url=item["source"],
+                                         event_name=item["event"], _approved=item["approval"])
+        if ok:
+            await utils.answer(message, "✅ Модуль установлен.")
+
     async def _install_archive(
         self,
         raw: bytes,
@@ -5174,6 +5344,7 @@ class PypyLoader(loader.Module):
         require_trusted_downgrade_check: bool = False,
         prev_trusted_key: str | None = None,
         event_name: str = "install",
+        _approved=None,
     ) -> bool:
         if loader_mod is None:
             loader_mod = self.lookup("LoaderMod")
@@ -5221,6 +5392,13 @@ class PypyLoader(loader.Module):
         package = _package_name(manifest["class"], digest)
 
         try:
+            report, pending = await self._review_install(
+                raw, manifest, sig_result, state, source_url, event_name, _approved)
+            if pending:
+                await self._show_passport(message, report, pending)
+                return False
+            if _approved is None:
+                await utils.answer(message, _html_escape(report))
             _extract_native(raw, manifest, package, digest)
             shim = _render_shim(manifest, package, sig_status=str(sig_result.get("status") or "unsigned"))
         except ArchiveRejected as exc:
@@ -5445,7 +5623,7 @@ class PypyLoader(loader.Module):
                             f"<pre>{utils.escape_html(changelog)}</pre>"
                         )
                 else:
-                    failed.append(f"{mod_key}: отклонено при установке")
+                    failed.append(f"{mod_key}: не обновлён. Проверь .pypypass")
             except Exception as exc:
                 failed.append(f"{mod_key}: {exc}")
 
@@ -6619,6 +6797,8 @@ class PypyLoader(loader.Module):
             lines.append(
                 f"• Update URL: <code>{utils.escape_html(manifest['update_url'])}</code>"
             )
+        declared, observed = info["permissions"]
+        lines.append(_html_escape(_passport_text(manifest, info["signature"], declared, observed)))
         if info["has_libs"]:
             lines.append("• Библиотеки: <b>встроенная папка <code>libs/</code></b>")
         if isinstance(info.get("brand"), dict):
@@ -6852,6 +7032,11 @@ class PypyLoader(loader.Module):
             _check_protected_tg_id(manifest.get("protected"), cur_tg_id)
             digest = hashlib.sha256(raw).hexdigest()
             package = _package_name(manifest["class"], digest)
+            report, pending = await self._review_install(
+                raw, manifest, sig_result, state, source_url, event_name)
+            if pending:
+                prefix = self.get_prefix() if hasattr(self, "get_prefix") else "."
+                return False, f"Нужно подтверждение. Открой паспорт через {prefix}pypypass {pending}"
             _extract_native(raw, manifest, package, digest)
             shim = _render_shim(manifest, package, sig_status=str(sig_result.get("status") or "unsigned"))
         except (ArchiveRejected, ValueError) as exc:

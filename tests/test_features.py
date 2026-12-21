@@ -184,6 +184,42 @@ async def demo(msg):
         self.assertNotIn(b"mock-value-42", self.out.read_bytes())
 
 
+    def test_passport(self):
+        async def run():
+            from types import SimpleNamespace
+            ldr = PL.PypyLoader()
+            core = SimpleNamespace(load_module=mock.AsyncMock(return_value=True))
+            ldr.mods = {"LoaderMod": core}
+            self.main.write_text(SOURCE + "\nimport socket\n")
+            declaration = self.src / "permissions.json"
+            declaration.write_text('["profiles"]')
+            raw = self.build()["zip_bytes"]
+            self.assertFalse(await ldr._install_bytes(raw, base.Msg(), core))
+            core.load_module.assert_not_called()
+            self.assertIn("профили", base.ANSWERS[-1])
+            self.assertIn("сеть", base.ANSWERS[-1])
+            key = next(iter(ldr._pending_passports()))
+            await ldr.pypypass(base.Msg(args_raw="cancel " + key))
+            await ldr.pypypass(base.Msg(args_raw="install " + key))
+            core.load_module.assert_not_called()
+            ok, text = await ldr._panel_install_raw(raw, core)
+            self.assertFalse(ok)
+            key = text.split()[-1]
+            await ldr.pypypass(base.Msg(args_raw=key))
+            await ldr.pypypass(base.Msg(args_raw="install " + key))
+            self.assertEqual(core.load_module.await_count, 1)
+            rec = PL._load_state()["modules"]["FeatureTest"]
+            self.assertEqual(rec["permissions"], ["network", "profiles"])
+            declaration.write_text('["messages", "profiles"]')
+            self.assertFalse(await ldr._install_bytes(self.build()["zip_bytes"], base.Msg(), core))
+            self.assertIn("Новые права — чтение сообщений", base.ANSWERS[-1])
+            self.assertEqual(core.load_module.await_count, 1)
+            declaration.write_text('["invalid"]')
+            with self.assertRaises(B.BuildError):
+                self.build()
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

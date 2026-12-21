@@ -1162,6 +1162,9 @@ def test_protected_ram_loading_and_lock_ids():
         inst.client = types.SimpleNamespace(tg_id=777001)
         ANSWERS.clear()
         await inst.lm(Msg(raw_locked))
+        assert not loaded_docs and "pypypass install" in ANSWERS[-1]
+        key = next(iter(inst._pending_passports()))
+        await inst.pypypass(Msg(args_raw="install " + key))
         assert len(loaded_docs) == 1
 
         ANSWERS.clear()

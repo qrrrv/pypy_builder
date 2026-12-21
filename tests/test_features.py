@@ -102,6 +102,37 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("расширение", str(self.build()["warnings"]))
 
 
+    def test_embed(self):
+        import pypy_embed as E
+        url = "https://example.org/icon.png"
+        original = 'from __future__ import annotations\n' + SOURCE + f'''
+LOGO = "{url}"
+async def demo(msg):
+    await msg.respond(LOGO, file=LOGO)
+    await msg.send_file(1, "{url}")
+'''
+        self.main.write_text(original)
+        data = (base.BUILDER_DIR / "example/assets/icon.png").read_bytes()
+        with mock.patch.object(E, "_download", return_value=data) as get:
+            self.build()
+            get.assert_not_called()
+            m, directory = load(self.build(embed_assets=True)["zip_bytes"])
+            get.assert_called_once()
+            msg = mock.AsyncMock()
+            asyncio.run(m.demo(msg))
+            path = msg.respond.call_args.kwargs["file"]
+            self.assertEqual(msg.respond.call_args.args[0], url)
+            self.assertEqual(msg.send_file.call_args.args[1], path)
+            self.assertEqual(base.Path(path).read_bytes(), data)
+            self.assertEqual(self.main.read_text(), original)
+        with mock.patch.object(E, "_download", return_value=b"<html>"):
+            with self.assertRaises(B.BuildError):
+                self.build(embed_assets=True)
+        for link in ("https://127.0.0.1/logo.png", "https://[::1]/a.png", url + "?auth=1"):
+            with self.assertRaises(ValueError):
+                E._download(link, 1024)
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

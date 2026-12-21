@@ -78,6 +78,7 @@ def preview(argv, *, build, build_error, watch):
     parser.add_argument("commands", nargs="*", help='Например ".hello Мир" ":tap +1"')
     parser.add_argument("--scenario", type=Path, help="Сценарий в JSON")
     parser.add_argument("--reply", help="Текст сообщения, на которое отвечает команда")
+    parser.add_argument("--embed-assets", action="store_true", help="Скачать и встроить медиа из HTTPS-ссылок")
     parser.add_argument("--bundle-deps", action="store_true", help="Встроить установленные pure-Python зависимости")
     parser.add_argument("--entry")
     parser.add_argument("--class-name")
@@ -101,7 +102,7 @@ def preview(argv, *, build, build_error, watch):
             with tempfile.TemporaryDirectory(prefix="pypy_preview_") as folder:
                 root = Path(folder)
                 out = root / "preview.pypy"
-                info = build(str(args.source), out=str(out), entry=args.entry, class_name=args.class_name, bundle_deps=args.bundle_deps)
+                info = build(str(args.source), out=str(out), entry=args.entry, class_name=args.class_name, embed_assets=args.embed_assets, bundle_deps=args.bundle_deps)
                 with zipfile.ZipFile(out) as archive:
                     archive.extractall(root / "_pypy_preview")
                 plan = dict(steps=steps, module=info["class_name"], entry=info["entry"].stem,

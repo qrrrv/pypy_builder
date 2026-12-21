@@ -17,7 +17,7 @@ from .. import utils
 from . import ASSETS_DIR, DATA_DIR
 from . import _pypy_assets
 
-VERSION = "0.9.2"
+VERSION = "0.9.3"
 _log = logging.getLogger(__name__)
 
 

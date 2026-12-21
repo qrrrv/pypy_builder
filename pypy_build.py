@@ -56,7 +56,7 @@ import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.9.2"
+TOOL_VERSION = "0.9.3"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
@@ -3071,11 +3071,13 @@ def build(
     out: str | None = None,
     class_name: str | None = None,
     fmt: str = "native",
+    _media_cache: dict | None = None,
     sign_key: str | None = None,
     update_url: str | None = None,
     expires_in: str | None = None,
     expires_at: str | None = None,
     revoke_url: str | None = None,
+    embed_assets: bool = False,
     bundle_deps: bool = False,
     optimize_assets: bool = False,
     version_from_git: bool = False,
@@ -3193,6 +3195,13 @@ def build(
     files = _collect_files(root, entry_path, single_file, output_path)
     if entry_path.name not in files:
         raise BuildError(f"Входной файл {entry_path.name} не попал в архив")
+    if embed_assets:
+        try:
+            from pypy_embed import embed
+            from http.client import HTTPException
+            embed(files, {} if _media_cache is None else _media_cache)
+        except (ValueError, SyntaxError, OSError, HTTPException) as exc:
+            raise BuildError(f"--embed-assets: {exc}") from exc
     bundled = {}
     if bundle_deps:
         specs = [token for line in meta_lines if (match := REQUIRES_LINE_RE.match(line.strip()))
@@ -4140,6 +4149,7 @@ def build_repo(
     expires_in: str | None = None,
     expires_at: str | None = None,
     revoke_url: str | None = None,
+    embed_assets: bool = False,
     bundle_deps: bool = False,
     optimize_assets: bool = False,
     version_from_git: bool = False,
@@ -4198,6 +4208,7 @@ def build_repo(
     if is_protected:
         include_sources = False
 
+    media_cache = {}
     native_info = build(
         str(source_path),
         entry=entry,
@@ -4209,6 +4220,7 @@ def build_repo(
         expires_in=expires_in,
         expires_at=expires_at,
         revoke_url=revoke_url,
+        embed_assets=embed_assets, _media_cache=media_cache,
         bundle_deps=bundle_deps,
         optimize_assets=optimize_assets,
         version_from_git=version_from_git,
@@ -4228,6 +4240,7 @@ def build_repo(
             out=str(wrapper_out),
             class_name=mod_class,
             fmt="wrapper",
+            embed_assets=embed_assets, _media_cache=media_cache,
             bundle_deps=bundle_deps,
             optimize_assets=optimize_assets,
             version_from_git=version_from_git,
@@ -4443,6 +4456,7 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--embed-assets", action="store_true", help="Скачать и встроить медиа из HTTPS-ссылок")
     parser.add_argument("--bundle-deps", action="store_true", help="Встроить установленные pure-Python зависимости")
     parser.add_argument(
         "source",
@@ -4582,7 +4596,7 @@ def _run_build(argv: list[str]) -> int:
         expires_in=eff_exp_in,
         expires_at=args.expires_at,
         revoke_url=eff_rev_url,
-        bundle_deps=args.bundle_deps,
+        embed_assets=args.embed_assets, bundle_deps=args.bundle_deps,
         optimize_assets=eff_opt,
         version_from_git=args.version_from_git,
         protect=args.protect,
@@ -4659,6 +4673,7 @@ def _run_build(argv: list[str]) -> int:
 
 def _run_doctor(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="pypy_build.py doctor", description="Проверить проект без запуска кода")
+    parser.add_argument("--embed-assets", action="store_true", help="Скачать и встроить медиа из HTTPS-ссылок")
     parser.add_argument("--bundle-deps", action="store_true", help="Встроить установленные pure-Python зависимости")
     parser.add_argument("source")
     parser.add_argument("--entry")
@@ -4667,7 +4682,7 @@ def _run_doctor(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     with tempfile.TemporaryDirectory(prefix="pypy_doctor_") as tmp:
         target = str(Path(tmp) / "check.pypy")
-        info = build(args.source, out=target, entry=args.entry, class_name=args.class_name, bundle_deps=args.bundle_deps)
+        info = build(args.source, out=target, entry=args.entry, class_name=args.class_name, embed_assets=args.embed_assets, bundle_deps=args.bundle_deps)
         report = inspect_archive(target)
     print(f"{info['class_name']} · {len(info['files'])} файлов · {_human_size(info['wrapper_bytes'])}")
     print("Команды", ", ".join("." + cmd for cmd in report["commands"]) or "не обнаружены")
@@ -5074,6 +5089,7 @@ def _run_repo(argv: list[str]) -> int:
             "(<ClassName>.pypy + <ClassName>.py + pypy.json + full.txt + README.md)."
         ),
     )
+    parser.add_argument("--embed-assets", action="store_true", help="Скачать и встроить медиа из HTTPS-ссылок")
     parser.add_argument("--bundle-deps", action="store_true", help="Встроить установленные pure-Python зависимости")
     parser.add_argument("source", help="Папка модуля (с main.py) или одиночный .py-файл")
     parser.add_argument("-o", "--out", dest="out_dir", help="Папка репозитория (по умолчанию ./<ClassName>_repo)")
@@ -5126,7 +5142,7 @@ def _run_repo(argv: list[str]) -> int:
         expires_in=eff_exp_in,
         expires_at=args.expires_at,
         revoke_url=eff_rev,
-        bundle_deps=args.bundle_deps,
+        embed_assets=args.embed_assets, bundle_deps=args.bundle_deps,
         optimize_assets=eff_opt,
         version_from_git=args.version_from_git,
         description=args.description,

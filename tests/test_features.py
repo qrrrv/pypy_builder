@@ -258,6 +258,40 @@ async def demo(msg):
             exec(shim, {"__package__": "heroku.modules"})
 
 
+    def test_database(self):
+        import sqlite3
+        self.main.write_text(SOURCE + '\nfrom . import sdk\n')
+        async def run():
+            m, directory = load(self.build()["zip_bytes"])
+            db = m.sdk.db
+            self.assertIsNone(await db.get("players", 3))
+            self.assertEqual(await db.insert("players", {"id": 3, "wins": 7}), 3)
+            await db.insert("players", {"id": 3, "name": "O'Brien"})
+            await asyncio.gather(*(db.increment("players", 3, "wins") for _ in range(12)))
+            self.assertEqual((await db.get("players", 3))["wins"], 19)
+            self.assertEqual(await db.increment("players", 9, "wins"), 1)
+            self.assertEqual((await db.top("players", "wins"))[0]["id"], 3)
+            with self.assertRaises(ValueError):
+                await db.migrate(1, {"players": {"bonus": "REAL", "bad": "BAD"}})
+            self.assertNotIn("bonus", await db.get("players", 3))
+            self.assertTrue(await db.migrate(1, {"players": {"bonus": "REAL"}}))
+            self.assertFalse(await db.migrate(1, {}))
+            with self.assertRaises(ValueError):
+                await db.get("players; DROP TABLE players", 3)
+            backup = await db.backup()
+            updated, directory = load(self.build(protect=True)["zip_bytes"])
+            db = updated.sdk.db
+            self.assertEqual((await db.get("players", 3))["name"], "O'Brien")
+            self.assertTrue(await db.delete("players", 3))
+            self.assertIsNone(await db.get("players", 3))
+            check = sqlite3.connect(backup)
+            try:
+                self.assertEqual(check.execute("SELECT wins FROM players WHERE id=3").fetchone()[0], 19)
+            finally:
+                check.close()
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

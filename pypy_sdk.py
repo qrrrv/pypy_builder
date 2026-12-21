@@ -17,7 +17,7 @@ from .. import utils
 from . import ASSETS_DIR, DATA_DIR
 from . import _pypy_assets
 
-VERSION = "0.9.7"
+VERSION = "0.9.8"
 _log = logging.getLogger(__name__)
 
 
@@ -287,6 +287,160 @@ class Storage:
             return True
 
 
+class Database:
+    """Small per-module SQLite database. All I/O runs outside the event loop."""
+    def __init__(self):
+        self.path = Path(DATA_DIR) / "pypy_sdk.sqlite3"
+
+    @staticmethod
+    def _name(value):
+        if (not isinstance(value, str) or not value.isidentifier() or len(value) > 80
+                or value.lower().startswith("sqlite_")):
+            raise ValueError(f"Недопустимое имя таблицы или поля: {value!r}")
+        return '"' + value + '"'
+
+    @staticmethod
+    def _id(value):
+        if type(value) not in (int, str):
+            raise ValueError("id должен быть строкой или целым числом")
+        return value
+
+    def _execute(self, action, write):
+        import sqlite3
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.is_symlink():
+            raise ValueError("Путь к базе не должен быть ссылкой")
+        conn = sqlite3.connect(self.path, timeout=10)
+        try:
+            conn.row_factory = sqlite3.Row
+            with conn:
+                if write:
+                    conn.execute("BEGIN IMMEDIATE")
+                return action(conn)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _exists(conn, table):
+        return bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE",
+            (table,),
+        ).fetchone())
+
+    def _ensure(self, conn, table, columns):
+        target = self._name(table)
+        conn.execute(f'CREATE TABLE IF NOT EXISTS {target} ("id" BLOB PRIMARY KEY NOT NULL)')
+        current = {row["name"].lower() for row in conn.execute(f"PRAGMA table_info({target})")}
+        for name, kind in columns.items():
+            field = self._name(name)
+            if kind not in {"TEXT", "INTEGER", "REAL", "BLOB"}:
+                raise ValueError("Тип поля должен быть TEXT, INTEGER, REAL или BLOB")
+            if name.lower() not in current:
+                conn.execute(f"ALTER TABLE {target} ADD COLUMN {field} {kind}")
+                current.add(name.lower())
+
+    async def insert(self, table, row):
+        """Create or update a row by id, preserving unspecified columns."""
+        row = dict(row)
+        self._id(row.get("id"))
+        target = self._name(table)
+        names = [self._name(k) for k in row]
+        fields = [self._name(k) for k in row if k != "id"]
+        updates = ", ".join(f"{key}=excluded.{key}" for key in fields)
+        conflict = "DO UPDATE SET " + updates if fields else "DO NOTHING"
+        sql = (f"INSERT INTO {target} ({', '.join(names)}) VALUES ({', '.join('?' for _ in row)}) "
+               f'ON CONFLICT("id") {conflict}')
+
+        def save(conn):
+            self._ensure(conn, table, {k: "BLOB" for k in row})
+            conn.execute(sql, tuple(row.values()))
+            return row["id"]
+        return await asyncio.to_thread(self._execute, save, True)
+
+    async def get(self, table, id, default=None):
+        target, key = self._name(table), self._id(id)
+
+        def fetch(conn):
+            if not self._exists(conn, table):
+                return default
+            row = conn.execute(f"SELECT * FROM {target} WHERE id=?", (key,)).fetchone()
+            return dict(row) if row is not None else default
+        return await asyncio.to_thread(self._execute, fetch, False)
+
+    async def increment(self, table, id, field, amount=1):
+        target, key, column = self._name(table), self._id(id), self._name(field)
+        if field.lower() == "id" or type(amount) not in (float, int):
+            raise ValueError("Укажи числовую прибавку к полю кроме id")
+
+        def add(conn):
+            self._ensure(conn, table, {field: "INTEGER"})
+            row = conn.execute(f"SELECT {column} FROM {target} WHERE id=?", (key,)).fetchone()
+            previous = 0 if row is None or row[0] is None else row[0]
+            if not isinstance(previous, (int, float)):
+                raise ValueError("Значение поля не является числом")
+            value = previous + amount
+            conn.execute(f"INSERT INTO {target}(id, {column}) VALUES (?,?) "
+                         f"ON CONFLICT(id) DO UPDATE SET {column}=excluded.{column}", (key, value))
+            return value
+        return await asyncio.to_thread(self._execute, add, True)
+
+    async def top(self, table, field, limit=10):
+        target, column = self._name(table), self._name(field)
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Лимит от 1 до 100")
+
+        def leaders(conn):
+            if not self._exists(conn, table):
+                return []
+            rows = conn.execute(f"SELECT * FROM {target} AS t WHERE t.{column} IS NOT NULL "
+                                f"ORDER BY t.{column} DESC, id LIMIT ?", (limit,))
+            return [dict(row) for row in rows]
+        return await asyncio.to_thread(self._execute, leaders, False)
+
+    async def delete(self, table, id):
+        target, key = self._name(table), self._id(id)
+
+        def remove(conn):
+            return self._exists(conn, table) and bool(
+                conn.execute(f"DELETE FROM {target} WHERE id=?", (key,)).rowcount)
+        return await asyncio.to_thread(self._execute, remove, True)
+
+    async def migrate(self, version, schema):
+        """Apply one additive migration atomically. Replays are no-ops."""
+        if type(version) is not int or not 1 <= version <= 2147483647:
+            raise ValueError("Укажи положительный номер версии")
+
+        def change(conn):
+            current = conn.execute("PRAGMA user_version").fetchone()[0]
+            if current >= version:
+                return False
+            if version != current + 1:
+                raise ValueError("Миграции применяются по порядку, начиная с 1")
+            for table, fields in schema.items():
+                self._ensure(conn, table, fields)
+            conn.execute(f"PRAGMA user_version={version}")
+            return True
+        return await asyncio.to_thread(self._execute, change, True)
+
+    async def backup(self) -> Path:
+        import sqlite3
+
+        def copy(conn):
+            fd, name = tempfile.mkstemp(dir=self.path.parent, prefix="backup-", suffix=".sqlite3")
+            os.close(fd)
+            try:
+                output = sqlite3.connect(name)
+                try:
+                    conn.backup(output)
+                finally:
+                    output.close()
+                return Path(name)
+            except BaseException:
+                Path(name).unlink(missing_ok=True)
+                raise
+        return await asyncio.to_thread(self._execute, copy, False)
+
+
 class Cache:
     """Ограниченный кэш в памяти с временем жизни в секундах."""
     def __init__(self, limit=256):
@@ -345,5 +499,6 @@ class Scheduler:
 
 
 storage = Storage()
+db = Database()
 cache = Cache()
 scheduler = Scheduler()

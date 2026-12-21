@@ -1,13 +1,14 @@
 # meta developer: @JavaScript_XD
 # scope: heroku_min 2.2.0
 
-"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.6.0 / PypyBuilder v0.8.0).
+"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.7.0 / PypyBuilder v0.9.0).
 
 Модуль-расширение загрузчика. Перехватывает .lm и .dlm, обучая их ставить
 настоящие zip-архивы .pypy (с исходниками, ассетами и libs/) из файлов, прямых URL
 и обычных ссылок на GitHub-репозитории (https://github.com/user/repo).
 
-Возможности v1.5.0:
+Возможности v1.7.0:
+  • .pypydoctor <путь> для диагностики и .pypybuild для сборки локального проекта.
   • интерактивная Rich Message панель и Витрина модулей PypyHub (.pypypanel / .pyp / .pypyhub / .pyhub):
   • постоянная папка данных loaded_modules/_pypy_data/<ClassName>/
     (доступна как `from . import DATA_DIR, ASSETS_DIR` и `self.pypy_data_dir`);
@@ -48,6 +49,7 @@ import pathlib
 import re
 import mimetypes
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -190,7 +192,7 @@ _META_UPDATE_URL_RE = re.compile(
 )
 _URL_FIND_RE = re.compile(r"https?://[^\s<>\"']+")
 
-__version__ = (1, 6, 0)
+__version__ = (1, 7, 0)
 
 
 class ArchiveRejected(ValueError):
@@ -2126,10 +2128,10 @@ def _audit_python_source(filename: str, source: str) -> tuple[list[str], list[st
                 ):
                     continue
                 cmd_name: str | None = None
-                if any(_is_command_decorator(d) for d in body_item.decorator_list):
-                    cmd_name = body_item.name
-                elif body_item.name.endswith("cmd") and len(body_item.name) > 3:
-                    cmd_name = body_item.name[:-3]
+                if body_item.name.endswith("cmd") and len(body_item.name) > 3:
+                    cmd_name = body_item.name[:-3].lower()
+                elif any(_is_command_decorator(d) for d in body_item.decorator_list):
+                    cmd_name = body_item.name.lower()
                 if cmd_name and cmd_name not in seen_cmds:
                     seen_cmds.add(cmd_name)
                     commands.append(cmd_name)
@@ -3364,6 +3366,9 @@ def _render_protected_shim(manifest: dict, package: str, prot_meta: dict, sig_st
         + "_pypy_pkg.DATA_DIR = _PYPY_DATA_DIR\n"
         + "_pypy_pkg.PACKAGE_DIR = _PYPY_PKG_DIR\n"
         + '_pypy_pkg.ASSETS_DIR = _PYPY_PKG_DIR / "assets"\n'
+        + f"_pypy_brand = {manifest.get('brand')!r}\n"
+        + "_pypy_pkg.BRAND = _pypy_brand\n"
+        + '_pypy_pkg.WEBAPP_DIR = _PYPY_PKG_DIR / "webapp"\n'
         + '_pypy_module = _pypy_importlib.import_module("{}.{}".format(_pypy_root, _PYPY_ENTRY))\n'
         + f"{class_name} = getattr(_pypy_module, _PYPY_CLASS)\n"
         + f'if not hasattr({class_name}, "pypy_data_dir"):\n'
@@ -3380,9 +3385,6 @@ def _render_protected_shim(manifest: dict, package: str, prot_meta: dict, sig_st
         + "        if callable(_pypy_orig_ready):\n"
         + "            return await _pypy_orig_ready(self, client, db)\n"
         + f"    {class_name}.client_ready = _pypy_guard_ready\n"
-        + f"_pypy_brand = {manifest.get('brand')!r}\n"
-        + "_pypy_pkg.BRAND = _pypy_brand\n"
-        + '_pypy_pkg.WEBAPP_DIR = _PYPY_PKG_DIR / "webapp"\n'
         + f'if not hasattr({class_name}, "pypy_brand"):\n'
         + f"    {class_name}.pypy_brand = _pypy_brand\n"
         + f'if not hasattr({class_name}, "pypy_brand_html"):\n'
@@ -3446,15 +3448,15 @@ def _render_shim(manifest: dict, package: str, sig_status: str = "unsigned") -> 
         + "_pypy_pkg.DATA_DIR = _PYPY_DATA_DIR\n"
         + "_pypy_pkg.PACKAGE_DIR = _PYPY_PKG_DIR\n"
         + '_pypy_pkg.ASSETS_DIR = _PYPY_PKG_DIR / "assets"\n'
+        + f"_pypy_brand = {manifest.get('brand')!r}\n"
+        + "_pypy_pkg.BRAND = _pypy_brand\n"
+        + '_pypy_pkg.WEBAPP_DIR = _PYPY_PKG_DIR / "webapp"\n'
         + "_pypy_module = _pypy_importlib.import_module(\n"
         + '    "heroku.{}.{}".format(_PYPY_PACKAGE, _PYPY_ENTRY)\n'
         + ")\n"
         + f"{class_name} = getattr(_pypy_module, _PYPY_CLASS)\n"
         + f'if not hasattr({class_name}, "pypy_data_dir"):\n'
         + f"    {class_name}.pypy_data_dir = _PYPY_DATA_DIR\n"
-        + f"_pypy_brand = {manifest.get('brand')!r}\n"
-        + "_pypy_pkg.BRAND = _pypy_brand\n"
-        + '_pypy_pkg.WEBAPP_DIR = _PYPY_PKG_DIR / "webapp"\n'
         + f'if not hasattr({class_name}, "pypy_brand"):\n'
         + f"    {class_name}.pypy_brand = _pypy_brand\n"
         + f'if not hasattr({class_name}, "pypy_brand_html"):\n'
@@ -3626,7 +3628,8 @@ def _find_builder_script() -> pathlib.Path | None:
     env_path = os.environ.get("PYPY_BUILDER_PATH")
     candidates: list[pathlib.Path] = []
     if env_path:
-        candidates.append(pathlib.Path(env_path).expanduser())
+        configured = pathlib.Path(env_path).expanduser()
+        return configured.resolve() if configured.is_file() else None
     here = pathlib.Path(__file__).resolve().parent
     candidates.extend(
         [
@@ -3635,10 +3638,35 @@ def _find_builder_script() -> pathlib.Path | None:
             pathlib.Path.home() / "pypy_builder" / "pypy_build.py",
         ]
     )
-    for cand in candidates:
-        if cand.is_file():
-            return cand.resolve()
-    return None
+    existing = [p for p in candidates if p.is_file()]
+    # Не запускаем кандидатов для определения версии.
+    return max(existing, key=_builder_version).resolve() if existing else None
+
+
+def _builder_version(path: pathlib.Path) -> tuple[int, ...]:
+    try:
+        with path.open(encoding="utf-8-sig") as src:
+            match = re.search(r"""^TOOL_VERSION\s*=\s*["'](\d+\.\d+\.\d+)["']""", src.read(8192), re.M)
+        if match:
+            return tuple(map(int, match[1].split(".")))
+    except (OSError, UnicodeError):
+        pass
+    return (0, 0, 0)
+
+
+def _build_args(raw: str, *, doctor: bool = False) -> tuple[pathlib.Path, set[str]]:
+    try:
+        tokens = shlex.split(raw)
+    except ValueError as exc:
+        raise ValueError("Проверь кавычки вокруг пути") from exc
+    allowed = set() if doctor else {"--install", "--optimize", "--protect", "--watermark"}
+    flags = {t for t in tokens if t.startswith("--")}
+    if flags - allowed:
+        raise ValueError("Неизвестный параметр " + sorted(flags - allowed)[0])
+    path = " ".join(t for t in tokens if t not in flags).strip()
+    if not path:
+        raise ValueError("Укажи папку модуля или .py")
+    return pathlib.Path(path).expanduser().resolve(), flags
 
 
 
@@ -4790,7 +4818,7 @@ def _panel_callback_decorator():
 
 @loader.tds
 class PypyLoader(loader.Module):
-    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.6.0)"""
+    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.7.0)"""
 
     strings = {
         "name": "PypyLoader",
@@ -5131,8 +5159,11 @@ class PypyLoader(loader.Module):
         except UnicodeDecodeError:
             await utils.answer(message, loader_mod.strings["bad_unicode"])
             return False
-        await loader_mod.load_module(doc, message, save_fs=True)
-        return True
+        result = await loader_mod.load_module(doc, message, save_fs=True)
+        if result is False:
+            await utils.answer(message, "❌ Heroku отклонил Python-модуль.")
+            return False
+        return True  # Старые загрузчики могут возвращать None.
 
     async def _install_archive(
         self,
@@ -5209,7 +5240,9 @@ class PypyLoader(loader.Module):
         if cur_tg_id is not None:
             setattr(loader, "_PYPY_ACTIVE_TG_ID", int(cur_tg_id))
         try:
-            await loader_mod.load_module(shim, message, save_fs=True)
+            if await loader_mod.load_module(shim, message, save_fs=True) is False:
+                await utils.answer(message, "❌ Heroku отклонил модуль. История не изменена.")
+                return False
         finally:
             if hasattr(loader, "_PYPY_ACTIVE_TG_ID"):
                 delattr(loader, "_PYPY_ACTIVE_TG_ID")
@@ -5509,7 +5542,9 @@ class PypyLoader(loader.Module):
             "protected": prev.get("protected"),
         }
         shim = _render_shim(manifest, prev_pkg)
-        await loader_mod.load_module(shim, message, save_fs=True)
+        if await loader_mod.load_module(shim, message, save_fs=True) is False:
+            await utils.answer(message, "❌ Heroku отклонил откат. История не изменена.")
+            return
 
         old_cur = {k: v for k, v in rec.items() if k != "previous"}
         swapped = dict(prev)
@@ -6044,37 +6079,38 @@ class PypyLoader(loader.Module):
                 logger.exception("PypyLoader: ошибка в _notify_loop")
                 await asyncio.sleep(300)
 
+    @loader.command(ru_doc="<путь> | Проверить проект без запуска кода")
+    async def pypydoctor(self, message: Message):
+        """<path> | Check a local module before packaging"""
+        await self._build_local(message, doctor=True)
+
     @loader.command(
-        ru_doc="<путь> [--install] [--optimize] | Собрать .pypy прямо из Telegram через pypy_build.py"
+        ru_doc="<путь> [--install] [--optimize] [--protect] [--watermark] | Собрать .pypy"
     )
     async def pypybuild(self, message: Message):
-        """<path> [--install] [--optimize] | Build a .pypy module straight from Telegram"""
-        tokens = utils.get_args_raw(message).strip().split()
-        do_install = "--install" in tokens
-        do_optimize = "--optimize" in tokens
-        do_protect = "--protect" in tokens
-        do_watermark = "--watermark" in tokens
-        paths = [
-            t
-            for t in tokens
-            if t not in {"--install", "--optimize", "--protect", "--watermark"}
-        ]
-        if not paths:
-            await utils.answer(
-                message,
-                "❌ Формат: <code>.pypybuild &lt;путь_к_папке_или_.py&gt; [--install] [--optimize]</code>",
-            )
+        """<path> [--install] [--optimize] [--protect] [--watermark] | Build a local module"""
+        await self._build_local(message)
+
+    async def _build_local(self, message: Message, *, doctor=False):
+        try:
+            source, flags = _build_args(utils.get_args_raw(message) or "", doctor=doctor)
+        except (ValueError, OSError) as exc:
+            await utils.answer(message, f"❌ {utils.escape_html(str(exc))}")
             return
+        do_install = "--install" in flags
         builder = _find_builder_script()
-        if builder is None:
+        if builder is None or _builder_version(builder) < (0, 9, 0):
+            found = str(builder) if builder else "не найден"
+            if builder:
+                found += " (v" + ".".join(map(str, _builder_version(builder))) + ")"
             await utils.answer(
                 message,
-                "❌ <b>Не нашёл <code>pypy_build.py</code>.</b>\n"
-                "<i>Положи его в <code>~/pypy_builder/pypy_build.py</code> "
-                "или задай переменную окружения <code>PYPY_BUILDER_PATH</code>.</i>",
+                "❌ Нужен PypyBuilder 0.9.0 или новее. Текущий путь "
+                f"<code>{utils.escape_html(found)}</code>.\n"
+                "Укажи файл pypy_build.py через PYPY_BUILDER_PATH "
+                "или обнови ~/pypy_builder вместе с pypy_sdk.py и pypy_preview.py.",
             )
             return
-        source = pathlib.Path(paths[0]).expanduser().resolve()
         if not source.exists():
             await utils.answer(
                 message,
@@ -6087,16 +6123,18 @@ class PypyLoader(loader.Module):
             if not loader_mod:
                 return
 
-        await utils.answer(message, "⏳ <b>Собираю .pypy...</b>")
+        await utils.answer(message, "🔍 Проверяю проект…" if doctor else "⏳ <b>Собираю .pypy...</b>")
         tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="pypy_tgbuild_"))
         try:
             out_file = tmp_dir / f"{source.stem}.pypy"
             cmd = [sys.executable, str(builder), str(source), "-o", str(out_file)]
-            if do_optimize:
+            if doctor:
+                cmd = [sys.executable, str(builder), "doctor", str(source)]
+            if "--optimize" in flags:
                 cmd.append("--optimize-assets")
-            if do_protect:
+            if "--protect" in flags:
                 cmd.append("--protect")
-            if do_watermark:
+            if "--watermark" in flags:
                 cmd.append("--watermark")
             proc = await asyncio.to_thread(
                 subprocess.run,
@@ -6105,6 +6143,11 @@ class PypyLoader(loader.Module):
                 text=True,
                 timeout=60,
             )
+            if doctor:
+                report = (proc.stdout + proc.stderr).strip()
+                title = "❌ Есть ошибки" if proc.returncode else "✅ Проверка завершена"
+                await utils.answer(message, f"{title}\n<pre>{utils.escape_html(report[:2800])}</pre>")
+                return
             if proc.returncode != 0 or not out_file.is_file():
                 err = (proc.stderr or proc.stdout or "ошибка сборки").strip()[-800:]
                 await utils.answer(
@@ -6759,15 +6802,14 @@ class PypyLoader(loader.Module):
 
 
     # --- Интерактивная Rich-панель и Витрина PypyHub (v1.5.0) ---------------
-    async def _panel_load_module_silent(self, loader_mod, doc: str, fallback_msg=None):
+    async def _panel_load_module_silent(self, loader_mod, doc: str, fallback_msg=None) -> bool:
         """Загружает модуль через LoaderMod, не ломая активную Rich-форму панели."""
         try:
-            await loader_mod.load_module(doc, None, save_fs=True)
-            return
+            return await loader_mod.load_module(doc, None, save_fs=True) is not False
         except (AttributeError, TypeError):
-            pass
-        if fallback_msg is not None:
-            await loader_mod.load_module(doc, fallback_msg, save_fs=True)
+            if fallback_msg is None:
+                return False
+            return await loader_mod.load_module(doc, fallback_msg, save_fs=True) is not False
 
     async def _panel_install_raw(
         self,
@@ -6786,7 +6828,8 @@ class PypyLoader(loader.Module):
                 doc = raw.decode("utf-8")
             except UnicodeDecodeError:
                 return False, "файл не в UTF-8"
-            await self._panel_load_module_silent(loader_mod, doc, fallback_msg=fallback_msg)
+            if not await self._panel_load_module_silent(loader_mod, doc, fallback_msg=fallback_msg):
+                return False, "Heroku отклонил Python-модуль"
             return True, "Python-модуль установлен"
 
         state = _load_state()
@@ -6815,7 +6858,8 @@ class PypyLoader(loader.Module):
         if cur_tg_id is not None:
             setattr(loader, "_PYPY_ACTIVE_TG_ID", int(cur_tg_id))
         try:
-            await self._panel_load_module_silent(loader_mod, shim, fallback_msg=fallback_msg)
+            if not await self._panel_load_module_silent(loader_mod, shim, fallback_msg=fallback_msg):
+                return False, "Heroku отклонил модуль"
         finally:
             if hasattr(loader, "_PYPY_ACTIVE_TG_ID"):
                 delattr(loader, "_PYPY_ACTIVE_TG_ID")
@@ -7466,7 +7510,10 @@ class PypyLoader(loader.Module):
                 "version_repr": prev.get("version_repr"),
             }
             shim = _render_shim(manifest, prev_pkg)
-            await self._panel_load_module_silent(loader_mod, shim, fallback_msg=win.get("origin_msg"))
+            if not await self._panel_load_module_silent(loader_mod, shim, fallback_msg=win.get("origin_msg")):
+                win["status"] = "❌ Heroku отклонил откат. История не изменена."
+                await self._panel_show("mod_detail")
+                return win["status"]
             old_cur = {k: v for k, v in rec.items() if k != "previous"}
             swapped = dict(prev)
             swapped["installed_at"] = int(time.time())

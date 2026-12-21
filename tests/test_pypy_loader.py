@@ -111,9 +111,12 @@ async def amain():
 
     orig_answer = utils.answer
     answers = []
+    menus = []
 
     async def fake_answer(message, text, *args, **kwargs):
         answers.append(str(text))
+        if kwargs.get("reply_markup"):
+            menus.append(kwargs["reply_markup"])
         return message
 
     utils.answer = fake_answer
@@ -151,7 +154,7 @@ class FakeCore(loader.Module):
         for cmd in (
             "lm", "dlm", "pypydlm", "pypypanel", "pypyhub", "pypywm", "pypyguard", "pypytop", "pypyadvisory", "pypyweb", "pypyupdate", "pypyrollback", "pypytrust",
             "pypyinfo", "pypycat", "pypygrep", "pypypin", "pypyunpin",
-            "pypyrm", "pypylog", "pypynotify", "pypybuild", "pypyclean", "pypystatus",
+            "pypyrm", "pypylog", "pypynotify", "pypybuild", "pypydoctor", "pypyclean", "pypystatus",
         ):
             assert cmd in mods.commands, (cmd, sorted(mods.commands))
         assert pypy_inst.__class__.__name__ == "PypyLoader"
@@ -265,13 +268,29 @@ class FakeCore(loader.Module):
         answers.clear()
         info_msg = FakeMessage(native_raw)
         info_msg.raw_text = ".pypyinfo"
-        info_msg.text = ".pypyinfo"
+        info_msg.text = info_msg.message = ".pypyinfo"
         await pypy_inst.pypyinfo(info_msg)
         assert any("Инспекция .pypy" in a and "PypyDemo" in a for a in answers), answers
         assert any("pypydemo" in a and "pypyextra" in a for a in answers), answers
         assert (loaded_dir / "_pypy_data" / "PypyDemo").is_dir()
         assert hasattr(native_inst, "pypy_data_dir")
 
+        # 10. Новый SDK с настоящей регистрацией Heroku. Кнопки вызываем локально.
+        pulse = BUILDER_DIR / "dist" / "Pulse.pypy"
+        msg = FakeMessage(pulse.read_bytes())
+        msg.message = ".pulsecount"
+        await pypy_inst.lm(msg)
+        pulse_inst = await register_source(
+            loader, check_mods, fake_loader.loaded[-1][0], "heroku.modules.Pulse_test"
+        )
+        check_mods.register_commands(pulse_inst)
+        await check_mods.commands["pulsecount"](msg)
+        assert "Значение 0" in answers[-1]
+        for row, col, expected in [(0, 1, "Значение 1"), (1, 0, "1/3"), (0, 0, "DATA_DIR")]:
+            button = menus[-1][row][col]
+            await button["callback"](msg, *button["args"])
+            assert expected in answers[-1], answers[-1]
+        print("Pulse SDK + вызовы кнопок OK")
         print("OK")
     finally:
         utils.answer = orig_answer

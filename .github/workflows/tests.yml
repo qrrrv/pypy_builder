@@ -19,4 +19,6 @@ jobs:
         env:
           HEROKU_NO_GIT: "1"
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 tests/test_limits.py
+        run: |
+          python3 tests/test_limits.py
+          python3 tests/test_dev.py

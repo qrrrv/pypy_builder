@@ -12,6 +12,9 @@
   pypy_build.py build <source> ...       # сборка (--sign-key, --expires-in, --revoke-url, --optimize-assets, --version-from-git)
   pypy_build.py repo <source> ...        # собрать готовый GitHub-репо (<Mod>.pypy + <Mod>.py + pypy.json + full.txt + --zip)
   pypy_build.py init [Name] ...          # создать скелет модуля (без имени — интерактивный режим)
+  pypy_build.py doctor <source>          # проверка проекта без исполнения
+  pypy_build.py test <source> ...        # локальные команды и сценарии
+  pypy_build.py dev <source> ...         # повтор сценария при изменениях
   pypy_build.py config [show|set|unset]  # глобальный конфиг ~/.config/pypy_builder/config.json
   pypy_build.py brand [show|set|init]    # видимый авторский бренд/бейдж (вшивается в подпись)
   pypy_build.py advisory -k <key> ...    # подписанные объявления и Kill-Switch для pypy.json
@@ -48,11 +51,12 @@ import subprocess
 import sys
 import textwrap
 import tokenize
+import tempfile
 import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.8.0"
+TOOL_VERSION = "0.9.0"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
@@ -148,6 +152,9 @@ META_BRAND_RE = re.compile(
 
 SUBCOMMANDS = {
     "build",
+    "doctor",
+    "test",
+    "dev",
     "repo",
     "init",
     "config",
@@ -1185,6 +1192,12 @@ def _pick_entry(root: Path, entry_arg: str | None) -> Path:
     if len(candidates) == 1:
         return candidates[0]
     if not candidates:
+        for path in (root / "main.py", root / "module.py"):
+            if path.is_file():
+                try:
+                    ast.parse(_read_text(path), filename=path.name)
+                except SyntaxError as exc:
+                    raise BuildError(f"{path.name}:{exc.lineno}: {exc.msg}") from exc
         raise BuildError(
             "В корне папки не найден .py с классом-наследником loader.Module. "
             "Положи модуль в main.py или укажи --entry."
@@ -1416,6 +1429,99 @@ def _collect_files(
     if "__init__.py" not in files:
         files["__init__.py"] = b""
     return files
+
+
+def _check_sources(files: dict[str, bytes], *, single_file: bool) -> list[str]:
+    """Проверка фактического содержимого пакета без импорта проекта."""
+    errors, warnings = [], []
+    trees = {}
+    need_sdk = False
+    for name, source in files.items():
+        if not name.endswith(".py"):
+            continue
+        try:
+            compile(source, name, "exec", dont_inherit=True)
+            tree = ast.parse(source, filename=name)
+        except (SyntaxError, ValueError) as exc:
+            errors.append(f"{name}:{getattr(exc, 'lineno', None) or 1}: {getattr(exc, 'msg', str(exc))}")
+            continue
+        if name.startswith("libs/"):
+            continue
+        trees[name] = tree
+        depth = len(PurePosixPath(name).parts)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == depth:
+                if node.module == "sdk" or (not node.module and any(a.name == "sdk" for a in node.names)):
+                    need_sdk = True
+
+    if need_sdk and not {"sdk.py", "sdk/__init__.py"}.intersection(files):
+        sdk_path = Path(__file__).with_name("pypy_sdk.py")
+        if not sdk_path.is_file():
+            raise BuildError("Для импорта sdk положи pypy_sdk.py рядом с pypy_build.py.")
+        files["sdk.py"] = sdk_path.read_bytes()
+        try:
+            compile(files["sdk.py"], "sdk.py", "exec", dont_inherit=True)
+        except SyntaxError as exc:
+            raise BuildError(f"pypy_sdk.py:{exc.lineno}: {exc.msg}") from exc
+
+    commands = {}
+    for name, tree in trees.items():
+        parent = PurePosixPath(name).parent.parts
+        for node in tree.body:
+            if not isinstance(node, ast.ImportFrom) or not node.level:
+                continue
+            levels = len(parent) + 1 - node.level
+            if levels < 0:
+                continue  # Импорт из heroku
+            base = parent[:levels]
+            if node.module:
+                modules = [node.module]
+            else:
+                init = trees.get("/".join((*base, "__init__.py")))
+                # Не трактуем имена, экспортируемые __init__.py, как файлы.
+                if init and any(not isinstance(stmt, (ast.Expr, ast.Pass)) for stmt in init.body):
+                    continue
+                names = {"*"}
+                if not base:
+                    names.update({"ASSETS_DIR", "DATA_DIR", "PACKAGE_DIR", "WEBAPP_DIR", "BRAND"})
+                modules = [alias.name for alias in node.names if alias.name not in names]
+            for mod in modules:
+                target = "/".join((*base, *mod.split(".")))
+                if target + ".py" not in files and not any(p.startswith(target + "/") for p in files):
+                    errors.append(f"{name}:{node.lineno}: в архиве нет {target}.py или пакета {target}/")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and (call := _call_name(node.func)) in {"sdk.asset", "sdk.send_asset"}:
+                idx = 0 if call == "sdk.asset" else 1
+                if len(node.args) > idx and isinstance(node.args[idx], ast.Constant):
+                    path = node.args[idx].value
+                    if isinstance(path, str) and f"assets/{path}" not in files:
+                        warnings.append(f"{name}:{node.lineno}: нет assets/{path}")
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for func in node.body:
+                if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                cmd = _command_name(func)
+                if not cmd:
+                    continue
+                loc = f"{name}:{func.lineno}"
+                if cmd in commands:
+                    warnings.append(f"{loc}: повтор команды .{cmd}, ранее {commands[cmd]}")
+                commands[cmd] = loc
+
+    if errors:
+        if single_file:
+            errors.append("Для многофайлового модуля укажи папку целиком вместо одного .py.")
+        raise BuildError("\n".join(errors))
+    return warnings
+
+
+def _command_name(func) -> str | None:
+    if func.name.endswith("cmd") and len(func.name) > 3:
+        return func.name[:-3].lower()
+    if any(_is_command_decorator(d) for d in func.decorator_list):
+        return func.name.lower()
+    return None
 
 
 def _check_limits(files: dict[str, bytes], zip_bytes: bytes) -> None:
@@ -3070,6 +3176,9 @@ def build(
         )
     )
     files = _collect_files(root, entry_path, single_file, output_path)
+    if entry_path.name not in files:
+        raise BuildError(f"Входной файл {entry_path.name} не попал в архив")
+    warnings.extend(_check_sources(files, single_file=single_file))
     optimized_saved = 0
     if optimize_assets:
         files, optimized_saved, opt_warns = _optimize_assets_in_place(files)
@@ -3124,9 +3233,6 @@ def build(
                 f"В корне модуля уже есть {NATIVE_MANIFEST_NAME!r}; это имя "
                 "зарезервировано под манифест. Переименуй файл."
             )
-        if entry_path.name not in files:
-            raise BuildError(f"Входной файл {entry_path.name} не попал в архив")
-
         manifest = _make_native_manifest(
             entry_path,
             selected_class,
@@ -3316,11 +3422,7 @@ def _audit_python_source(filename: str, source: str) -> tuple[list[str], list[st
                     body_item, (ast.FunctionDef, ast.AsyncFunctionDef)
                 ):
                     continue
-                cmd_name: str | None = None
-                if any(_is_command_decorator(d) for d in body_item.decorator_list):
-                    cmd_name = body_item.name
-                elif body_item.name.endswith("cmd") and len(body_item.name) > 3:
-                    cmd_name = body_item.name[:-3]
+                cmd_name = _command_name(body_item)
                 if cmd_name and cmd_name not in seen_cmds:
                     seen_cmds.add(cmd_name)
                     commands.append(cmd_name)
@@ -3661,6 +3763,41 @@ def unpack_archive(
     }
 
 
+def _add_sdk_demo(target: Path, cmd: str) -> None:
+    with (target / "extra.py").open("a", encoding="utf-8") as file:
+        file.write(f'''
+    @loader.command(ru_doc="| Открыть счётчик с кнопками")
+    @sdk.safe
+    async def {cmd}count(self, message):
+        """Show the counter"""
+        await self._counter(message)
+
+    async def _counter(self, message, delta=0):
+        value = sdk.storage.increment("count", delta) if delta else sdk.storage.get("count", 0)
+        await sdk.menu(message, "Счётчик", f"Значение {{value}}", [
+            [sdk.button("−1", self._counter, -1), sdk.button("+1", self._counter, 1)],
+            [sdk.button("Справка", self._help_pages)],
+        ])
+
+    async def _help_pages(self, call):
+        await sdk.pages(call, "Справка", [
+            "Нажми +1 или −1 для изменения счётчика.",
+            "Значение сохраняется в DATA_DIR.",
+            "Команда .{cmd}count снова откроет счётчик.",
+        ], per_page=1)
+''')
+    tests = target / "tests"
+    tests.mkdir()
+    steps = [
+        {"send": f".{cmd}count", "expect": "Значение 0"},
+        {"tap": "+1", "expect": "Значение 1"},
+        {"tap": "Справка", "expect": "1/3"},
+        {"tap": "Далее ›", "expect": "DATA_DIR"},
+        {"send": f".{cmd}count", "expect": "Значение 1"},
+    ]
+    (tests / "demo.json").write_text(json.dumps(steps, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
 def init_project(
     name: str,
     *,
@@ -3669,8 +3806,11 @@ def init_project(
     update_url: str | None = None,
     create_libs: bool = False,
     create_webapp: bool = False,
+    create_sdk: bool = False,
 ) -> Path:
     """Создаёт готовый скелет многофайлового модуля Heroku для сборки в .pypy."""
+    if update_url:
+        update_url = _validate_http_url(update_url)
     class_name = name.strip()
     if not class_name.isidentifier() or keyword.iskeyword(class_name):
         raise BuildError(
@@ -3749,12 +3889,15 @@ class ExtraMixin:
         encoding="utf-8",
     )
 
-    update_url_val = update_url or f"https://example.com/{class_name}.pypy"
+    if create_sdk:
+        extra = target / "extra.py"
+        extra.write_text("from . import sdk\n" + _read_text(extra), encoding="utf-8")
+        _add_sdk_demo(target, cmd_prefix)
+    update_line = f"# meta update_url: {update_url}\n" if update_url else ""
     (target / "main.py").write_text(
         f'''# meta developer: {developer}
 # meta version: 1.0.0
-# meta update_url: {update_url_val}
-
+{update_line}
 __version__ = (1, 0, 0)
 
 from pathlib import Path
@@ -4248,7 +4391,10 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
         epilog=(
             "Другие подкоманды:\n"
             "  pypy_build.py repo <source> [-o DIR] [--repo-url URL] [--zip FILE]\n"
-            "  pypy_build.py init [Name] [-d DIR] [--developer @author] [-i]\n"
+            "  pypy_build.py init [Name] [-d DIR] [--developer @author] [--sdk] [-i]\n"
+            "  pypy_build.py doctor <source> [--strict]\n"
+            "  pypy_build.py test <source> [команды ...] [--scenario FILE] [--reply TEXT]\n"
+            "  pypy_build.py dev <source> [команды ...] [--scenario FILE]  (повтор при сохранении)\n"
             "  pypy_build.py config [show | set <key> <val> | unset <key> | path]\n"
             "  pypy_build.py brand [show | set <field> <val> | init [dir] | unset <field>]\n"
             "  pypy_build.py advisory -k <key> --module <Name> --message <TXT> [--repo-dir DIR] [--kill-sha SHA]\n"
@@ -4473,6 +4619,28 @@ def _run_build(argv: list[str]) -> int:
     return 0
 
 
+def _run_doctor(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="pypy_build.py doctor", description="Проверить проект без запуска кода")
+    parser.add_argument("source")
+    parser.add_argument("--entry")
+    parser.add_argument("--class-name")
+    parser.add_argument("--strict", action="store_true", help="Считать предупреждения ошибками")
+    args = parser.parse_args(argv)
+    with tempfile.TemporaryDirectory(prefix="pypy_doctor_") as tmp:
+        target = str(Path(tmp) / "check.pypy")
+        info = build(args.source, out=target, entry=args.entry, class_name=args.class_name)
+        report = inspect_archive(target)
+    print(f"{info['class_name']} · {len(info['files'])} файлов · {_human_size(info['wrapper_bytes'])}")
+    print("Команды", ", ".join("." + cmd for cmd in report["commands"]) or "не обнаружены")
+    if "sdk.py" in info["files"]:
+        print("sdk.py в комплекте")
+    warnings = [w for w in info["warnings"] if not w.startswith("нативный .pypy ставится")]
+    for item in warnings:
+        print("⚠", item)
+    print(f"Проверка завершена. Предупреждений {len(warnings)}")
+    return int(bool(warnings) and args.strict)
+
+
 def _run_init(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="pypy_build.py init",
@@ -4485,6 +4653,7 @@ def _run_init(argv: list[str]) -> int:
     parser.add_argument("--developer", default=None, help="Значение для '# meta developer:'")
     parser.add_argument("--update-url", default=None, help="Значение для '# meta update_url:'")
     parser.add_argument("--libs", action="store_true", help="Создать папку libs/")
+    parser.add_argument("--sdk", action="store_true", help="Добавить SDK, интерактивный счётчик и тесты")
     parser.add_argument("--webapp", action="store_true", help="Создать заготовку Telegram Mini App (webapp/index.html)")
     parser.add_argument("-i", "--interactive", action="store_true", help="Интерактивный опрос")
     args = parser.parse_args(argv)
@@ -4514,9 +4683,12 @@ def _run_init(argv: list[str]) -> int:
         update_url=update_url,
         create_libs=create_libs,
         create_webapp=args.webapp,
+        create_sdk=args.sdk,
     )
     print(f"Создан скелет модуля {name}: {created}")
-    print(f"Собрать: python3 pypy_build.py {created}")
+    print(f'Собрать: python3 pypy_build.py "{created}"')
+    if args.sdk:
+        print(f'Проверить: python3 pypy_build.py dev "{created}"')
     return 0
 
 
@@ -5124,6 +5296,14 @@ def main(argv: list[str] | None = None) -> int:
             cmd, rest = raw_argv[0], raw_argv[1:]
             if cmd == "build":
                 return _run_build(rest)
+            if cmd == "doctor":
+                return _run_doctor(rest)
+            if cmd in {"test", "dev"}:
+                try:
+                    from pypy_preview import preview
+                except ImportError as exc:
+                    raise BuildError(f"Нужен pypy_preview.py рядом с билдером ({exc})") from exc
+                return preview(rest, build=build, build_error=BuildError, watch=cmd == "dev")
             if cmd == "repo":
                 return _run_repo(rest)
             if cmd == "init":
@@ -5151,7 +5331,7 @@ def main(argv: list[str] | None = None) -> int:
             if cmd == "unpack":
                 return _run_unpack(rest)
         return _run_build(raw_argv)
-    except BuildError as exc:
+    except (BuildError, OSError, SyntaxError) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         return 1
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Полные офлайн-тесты PypyBuilder v0.8.0 и PypyLoader v1.6.0 (Heroku НЕ нужен).
+"""Полные офлайн-тесты PypyBuilder v0.9.0 и PypyLoader v1.7.0 (Heroku НЕ нужен).
 
 Запуск:
   PYTHONDONTWRITEBYTECODE=1 python3 tests/test_limits.py

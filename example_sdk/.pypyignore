@@ -1,0 +1,6 @@
+# Файлы и папки, которые не попадут в .pypy-архив:
+*.bak
+*.tmp
+*.pypykey
+notes.md
+tests/

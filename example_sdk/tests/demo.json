@@ -1,0 +1,22 @@
+[
+  {
+    "send": ".pulsecount",
+    "expect": "Значение 0"
+  },
+  {
+    "tap": "+1",
+    "expect": "Значение 1"
+  },
+  {
+    "tap": "Справка",
+    "expect": "1/3"
+  },
+  {
+    "tap": "Далее ›",
+    "expect": "DATA_DIR"
+  },
+  {
+    "send": ".pulsecount",
+    "expect": "Значение 1"
+  }
+]

@@ -17,8 +17,70 @@ from .. import utils
 from . import ASSETS_DIR, DATA_DIR
 from . import _pypy_assets
 
-VERSION = "0.9.4"
+VERSION = "0.9.5"
 _log = logging.getLogger(__name__)
+
+
+class SecretSettings:
+    """A view of the current Heroku module's Hidden configuration fields."""
+
+    def __init__(self):
+        import weakref
+        self._owners = weakref.WeakSet()
+
+    def configure(self, module, *settings, **fields):
+        """Call once from __init__. Values in fields are descriptions only."""
+        from .. import loader
+        if not fields or any(not name.isidentifier() or not isinstance(doc, str)
+                             for name, doc in fields.items()):
+            raise ValueError("Укажи имена полей и их описания")
+        if getattr(module, "config", None) is not None:
+            raise ValueError("Передай обычные ConfigValue в configure перед именами секретов")
+        if any(getattr(item, "option", None) in fields for item in settings):
+            raise ValueError("Повтор имени настройки")
+        if getattr(utils, "_pypy_preview", False):
+            config = {item.option: item.default for item in settings}
+            config.update(dict.fromkeys(fields, ""))
+        else:
+            config = loader.ModuleConfig(*settings, *(
+                loader.ConfigValue(name, "", doc, validator=loader.validators.Hidden())
+                for name, doc in fields.items()
+            ))
+        self._owners.add(module)
+        module.config = config
+        module._pypy_secret_fields = frozenset(fields)
+
+    def _owner(self, module):
+        if module is None:
+            owners = list(self._owners)
+            if len(owners) != 1:
+                raise ValueError("Вызови sdk.secrets.configure и укажи module=self")
+            module = owners[0]
+        if module not in self._owners:
+            raise ValueError("Вызови sdk.secrets.configure в __init__")
+        return module
+
+    def status(self, *, module=None):
+        """Return readiness flags only, without values or fragments."""
+        owner = self._owner(module)
+        return {key: bool(owner.config[key]) for key in sorted(owner._pypy_secret_fields)}
+
+    async def get(self, name, *, module=None, message=None):
+        owner = self._owner(module)
+        if name not in owner._pypy_secret_fields:
+            raise KeyError("Поле не объявлено в sdk.secrets.configure")
+        value = owner.config[name]
+        if value:
+            return value
+        if message is not None:
+            prefix = owner.get_prefix() if hasattr(owner, "get_prefix") else "."
+            await utils.answer(message, "🔑 Открой «Избранное», вызови <code>" +
+                               escape(prefix) + "config</code> и заполни скрытое поле <code>" +
+                               escape(name) + "</code> в настройках модуля.")
+        return None
+
+
+secrets = SecretSettings()
 
 
 def escape(value) -> str:

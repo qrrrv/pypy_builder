@@ -74,3 +74,32 @@ from .libraries import BannerMaker
 Используйте относительные импорты внутри пакета. Для собственных ресурсов библиотеки подойдёт `Path(__file__).with_name("font.ttf")`. При сборке билдер проверяет имена, пути, дубли и лимиты, раскрывает библиотеку в пакет модуля и включает её в проверку кода. Можно сочетать с `--bundle-deps` и `--protect`. Пользователю достаточно итогового .pypy.
 
 Библиотека содержит исполняемый Python. Подключайте только проверенный код. Перед передачей .pypylib проверьте содержимое исходной папки.
+
+<a id="v5"></a>
+
+## 0.9.5 · Настройка ключей API через Heroku
+
+Через `sdk.secrets` автор объявляет скрытые поля, а пользователь заполняет их в настройках своего Heroku после установки. В коде указываются только имена и описания.
+
+```python
+from .. import loader
+from . import sdk
+
+@loader.tds
+class Weather(loader.Module):
+    strings = {"name": "Weather"}
+
+    def __init__(self):
+        sdk.secrets.configure(self, weather_api="Ключ погодного сервиса")
+
+    @loader.command()
+    async def weather(self, message):
+        key = await sdk.secrets.get("weather_api", module=self, message=message)
+        if key is None:
+            return
+        await sdk.success(message, "Ключ настроен")
+```
+
+При первом вызове с пустым полем SDK подскажет открыть `.config` в «Избранном». Сообщение с ключом модулю отправлять не нужно. `sdk.secrets.status(module=self)` показывает только заполненность полей. При одном экземпляре модуля достаточно `await sdk.secrets.get("weather_api")`. Обычные ConfigValue можно передать в configure после self перед именованными полями.
+
+Используется штатный ModuleConfig с валидатором Hidden. Значение хранит Heroku, SDK не пишет его в assets или JSON. Маскировка в интерфейсе не гарантирует шифрование хранилища и не ограничивает доступ к значению самого модуля. Используйте доверенные модули. Локальный preview начинает с пустых настроек.

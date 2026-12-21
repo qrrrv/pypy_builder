@@ -154,6 +154,36 @@ async def demo(msg):
             self.build()
 
 
+    def test_secrets(self):
+        import types
+        self.main.write_text(SOURCE + '\nfrom . import sdk\n')
+        m, directory = load(self.build(protect=True)["zip_bytes"])
+        owner = m.FeatureTest()
+        other = m.FeatureTest()
+        hidden = object()
+        def field(name, default, doc, validator):
+            self.assertIs(validator, hidden)
+            return name, default
+        attrs = dict(ConfigValue=field, ModuleConfig=lambda *pairs: dict(pairs),
+                     validators=types.SimpleNamespace(Hidden=lambda: hidden))
+        api = m.sdk.secrets
+        with mock.patch.multiple(base.loader_stub, create=True, **attrs):
+            api.configure(owner, weather_api="Weather API")
+            self.assertIsNone(asyncio.run(api.get("weather_api", message=base.Msg())))
+            self.assertIn("config", base.ANSWERS[-1])
+            owner.config["weather_api"] = "mock-value-42"
+            self.assertEqual(asyncio.run(api.get("weather_api")), "mock-value-42")
+            self.assertEqual(api.status(), {"weather_api": True})
+            api.configure(other, weather_api="Weather API")
+            self.assertIsNone(asyncio.run(api.get("weather_api", module=other)))
+            with self.assertRaises(ValueError):
+                asyncio.run(api.get("weather_api"))
+            with self.assertRaises(KeyError):
+                asyncio.run(api.get("missing", module=owner))
+        self.assertNotIn("mock-value-42", str(base.ANSWERS))
+        self.assertNotIn(b"mock-value-42", self.out.read_bytes())
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

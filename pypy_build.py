@@ -56,7 +56,7 @@ import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.9.0"
+TOOL_VERSION = "0.9.1"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
@@ -1445,7 +1445,7 @@ def _check_sources(files: dict[str, bytes], *, single_file: bool) -> list[str]:
         except (SyntaxError, ValueError) as exc:
             errors.append(f"{name}:{getattr(exc, 'lineno', None) or 1}: {getattr(exc, 'msg', str(exc))}")
             continue
-        if name.startswith("libs/"):
+        if name.startswith(("libs/", "_pypy_deps/")):
             continue
         trees[name] = tree
         depth = len(PurePosixPath(name).parts)
@@ -2007,7 +2007,7 @@ def _protect_module_files(
         parts = PurePosixPath(rel).parts
         is_libs = bool(parts and parts[0] == "libs")
         if rel.endswith(".py") and not is_libs:
-            if obfuscate and rel != "__init__.py" and data.strip():
+            if obfuscate and not rel.startswith("_pypy_deps/") and rel != "__init__.py" and data.strip():
                 text = data.decode("utf-8-sig")
                 obf = _obfuscate_python_source(text, filename=rel)
                 inner_py[rel] = obf.encode("utf-8")
@@ -3062,6 +3062,7 @@ def build(
     expires_in: str | None = None,
     expires_at: str | None = None,
     revoke_url: str | None = None,
+    bundle_deps: bool = False,
     optimize_assets: bool = False,
     version_from_git: bool = False,
     protect: bool = False,
@@ -3146,7 +3147,7 @@ def build(
 
     meta_lines = _extract_meta(source_text, tree)
     warnings: list[str] = []
-    if not single_file:
+    if not single_file and not bundle_deps:
         extra_reqs, req_warnings = _read_requirements_txt(root)
         warnings.extend(req_warnings)
         if extra_reqs:
@@ -3178,6 +3179,21 @@ def build(
     files = _collect_files(root, entry_path, single_file, output_path)
     if entry_path.name not in files:
         raise BuildError(f"Входной файл {entry_path.name} не попал в архив")
+    bundled = {}
+    if bundle_deps:
+        specs = [token for line in meta_lines if (match := REQUIRES_LINE_RE.match(line.strip()))
+                 for token in match.group(1).split()]
+        req_file = root / REQUIREMENTS_NAME
+        if not single_file and req_file.is_file() and not req_file.is_symlink():
+            specs.extend(line.split("#", 1)[0].strip() for line in _read_text(req_file).splitlines()
+                         if line.split("#", 1)[0].strip())
+        try:
+            from pypy_deps import bundle
+            bundled = bundle(files, specs, max_files=MAX_FILES, max_size=MAX_FILE_UNPACKED,
+                             max_total=MAX_TOTAL_UNPACKED)
+        except (ImportError, ValueError, OSError, SyntaxError) as exc:
+            raise BuildError(f"--bundle-deps: {exc}") from exc
+        meta_lines = [line for line in meta_lines if not REQUIRES_LINE_RE.match(line.strip())]
     warnings.extend(_check_sources(files, single_file=single_file))
     optimized_saved = 0
     if optimize_assets:
@@ -3362,6 +3378,7 @@ def build(
         "class_name": selected_class,
         "package": package,
         "files": result_files,
+        "bundled": bundled,
         "metadata": meta_lines,
         "update_url": resolved_update_url,
         "signature": signature_info,
@@ -4109,6 +4126,7 @@ def build_repo(
     expires_in: str | None = None,
     expires_at: str | None = None,
     revoke_url: str | None = None,
+    bundle_deps: bool = False,
     optimize_assets: bool = False,
     version_from_git: bool = False,
     description: str | None = None,
@@ -4177,6 +4195,7 @@ def build_repo(
         expires_in=expires_in,
         expires_at=expires_at,
         revoke_url=revoke_url,
+        bundle_deps=bundle_deps,
         optimize_assets=optimize_assets,
         version_from_git=version_from_git,
         protect=is_protected,
@@ -4195,6 +4214,7 @@ def build_repo(
             out=str(wrapper_out),
             class_name=mod_class,
             fmt="wrapper",
+            bundle_deps=bundle_deps,
             optimize_assets=optimize_assets,
             version_from_git=version_from_git,
             watermark=watermark,
@@ -4409,6 +4429,7 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--bundle-deps", action="store_true", help="Встроить установленные pure-Python зависимости")
     parser.add_argument(
         "source",
         help="Папка модуля (с main.py) или одиночный .py-файл",
@@ -4547,6 +4568,7 @@ def _run_build(argv: list[str]) -> int:
         expires_in=eff_exp_in,
         expires_at=args.expires_at,
         revoke_url=eff_rev_url,
+        bundle_deps=args.bundle_deps,
         optimize_assets=eff_opt,
         version_from_git=args.version_from_git,
         protect=args.protect,
@@ -4613,6 +4635,8 @@ def _run_build(argv: list[str]) -> int:
             f"Размеры:  zip {len(info['zip_bytes'])} Б, "
             f"base64 {info['payload_bytes']} Б, итог {info['wrapper_bytes']} Б"
         )
+    if info.get("bundled"):
+        print("Встроены", ", ".join(f"{k}=={v}" for k, v in info["bundled"].items()))
     for warning in info["warnings"]:
         print(f"Предупреждение: {warning}", file=sys.stderr)
     print(f"Готово:   {info['output']}")
@@ -4621,6 +4645,7 @@ def _run_build(argv: list[str]) -> int:
 
 def _run_doctor(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="pypy_build.py doctor", description="Проверить проект без запуска кода")
+    parser.add_argument("--bundle-deps", action="store_true", help="Встроить установленные pure-Python зависимости")
     parser.add_argument("source")
     parser.add_argument("--entry")
     parser.add_argument("--class-name")
@@ -4628,7 +4653,7 @@ def _run_doctor(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     with tempfile.TemporaryDirectory(prefix="pypy_doctor_") as tmp:
         target = str(Path(tmp) / "check.pypy")
-        info = build(args.source, out=target, entry=args.entry, class_name=args.class_name)
+        info = build(args.source, out=target, entry=args.entry, class_name=args.class_name, bundle_deps=args.bundle_deps)
         report = inspect_archive(target)
     print(f"{info['class_name']} · {len(info['files'])} файлов · {_human_size(info['wrapper_bytes'])}")
     print("Команды", ", ".join("." + cmd for cmd in report["commands"]) or "не обнаружены")
@@ -5035,6 +5060,7 @@ def _run_repo(argv: list[str]) -> int:
             "(<ClassName>.pypy + <ClassName>.py + pypy.json + full.txt + README.md)."
         ),
     )
+    parser.add_argument("--bundle-deps", action="store_true", help="Встроить установленные pure-Python зависимости")
     parser.add_argument("source", help="Папка модуля (с main.py) или одиночный .py-файл")
     parser.add_argument("-o", "--out", dest="out_dir", help="Папка репозитория (по умолчанию ./<ClassName>_repo)")
     parser.add_argument("--entry", help="Входной файл в корне папки")
@@ -5086,6 +5112,7 @@ def _run_repo(argv: list[str]) -> int:
         expires_in=eff_exp_in,
         expires_at=args.expires_at,
         revoke_url=eff_rev,
+        bundle_deps=args.bundle_deps,
         optimize_assets=eff_opt,
         version_from_git=args.version_from_git,
         description=args.description,

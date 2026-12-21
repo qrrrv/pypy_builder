@@ -1,13 +1,13 @@
 # meta developer: @JavaScript_XD
 # scope: heroku_min 2.2.0
 
-"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.7.0 / PypyBuilder v0.9.0).
+"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.7.1 / PypyBuilder v0.9.1).
 
 Модуль-расширение загрузчика. Перехватывает .lm и .dlm, обучая их ставить
 настоящие zip-архивы .pypy (с исходниками, ассетами и libs/) из файлов, прямых URL
 и обычных ссылок на GitHub-репозитории (https://github.com/user/repo).
 
-Возможности v1.7.0:
+Возможности v1.7.1:
   • .pypydoctor <путь> для диагностики и .pypybuild для сборки локального проекта.
   • интерактивная Rich Message панель и Витрина модулей PypyHub (.pypypanel / .pyp / .pypyhub / .pyhub):
   • постоянная папка данных loaded_modules/_pypy_data/<ClassName>/
@@ -192,7 +192,7 @@ _META_UPDATE_URL_RE = re.compile(
 )
 _URL_FIND_RE = re.compile(r"https?://[^\s<>\"']+")
 
-__version__ = (1, 7, 0)
+__version__ = (1, 7, 1)
 
 
 class ArchiveRejected(ValueError):
@@ -3659,7 +3659,7 @@ def _build_args(raw: str, *, doctor: bool = False) -> tuple[pathlib.Path, set[st
         tokens = shlex.split(raw)
     except ValueError as exc:
         raise ValueError("Проверь кавычки вокруг пути") from exc
-    allowed = set() if doctor else {"--install", "--optimize", "--protect", "--watermark"}
+    allowed = {"--bundle-deps"} if doctor else {"--bundle-deps", "--install", "--optimize", "--protect", "--watermark"}
     flags = {t for t in tokens if t.startswith("--")}
     if flags - allowed:
         raise ValueError("Неизвестный параметр " + sorted(flags - allowed)[0])
@@ -4818,7 +4818,7 @@ def _panel_callback_decorator():
 
 @loader.tds
 class PypyLoader(loader.Module):
-    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.7.0)"""
+    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.7.1)"""
 
     strings = {
         "name": "PypyLoader",
@@ -6085,10 +6085,10 @@ class PypyLoader(loader.Module):
         await self._build_local(message, doctor=True)
 
     @loader.command(
-        ru_doc="<путь> [--install] [--optimize] [--protect] [--watermark] | Собрать .pypy"
+        ru_doc="<путь> [--install] [--optimize] [--bundle-deps] [--protect] [--watermark] | Собрать .pypy"
     )
     async def pypybuild(self, message: Message):
-        """<path> [--install] [--optimize] [--protect] [--watermark] | Build a local module"""
+        """<path> [--install] [--optimize] [--bundle-deps] [--protect] [--watermark] | Build a local module"""
         await self._build_local(message)
 
     async def _build_local(self, message: Message, *, doctor=False):
@@ -6130,6 +6130,8 @@ class PypyLoader(loader.Module):
             cmd = [sys.executable, str(builder), str(source), "-o", str(out_file)]
             if doctor:
                 cmd = [sys.executable, str(builder), "doctor", str(source)]
+            if "--bundle-deps" in flags:
+                cmd.append("--bundle-deps")
             if "--optimize" in flags:
                 cmd.append("--optimize-assets")
             if "--protect" in flags:

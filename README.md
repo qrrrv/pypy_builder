@@ -1,17 +1,21 @@
-# PypyBuilder 0.9.0 для Heroku Userbot
+# PypyBuilder 0.9.1 для Heroku Userbot
 
 <p align="center">
   <a href="https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml"><img src="https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
-  <img src="https://img.shields.io/badge/version-0.9.0-blue" alt="version 0.9.0">
-  <img src="https://img.shields.io/badge/PypyLoader-1.7.0-purple" alt="PypyLoader 1.7.0">
+  <img src="https://img.shields.io/badge/version-0.9.1-blue" alt="version 0.9.1">
+  <img src="https://img.shields.io/badge/PypyLoader-1.7.1-purple" alt="PypyLoader 1.7.1">
   <img src="https://img.shields.io/badge/Heroku-2.2.0%2B-orange" alt="Heroku 2.2.0+">
   <img src="https://img.shields.io/badge/Ed25519-RFC%208032-emerald" alt="Ed25519">
   <img src="https://img.shields.io/badge/License-MIT-green" alt="License MIT">
 </p>
 
+## Сборка автономных модулей
+
+- [0.9.1 · Автоматическая упаковка зависимостей](FEATURES.md#v1)
+
 ## Быстрый старт
 
-**Для этой версии** установи `PypyLoader.py` из архива ответом `.lm` на файл в Telegram. Для примера установи `dist/Pulse.pypy` и вызови `.pulsecount`. Для кнопок в Telegram нужен настроенный inline-бот. Для разработки держи `pypy_build.py`, `pypy_sdk.py` и `pypy_preview.py` рядом.
+**Для этой версии** установи `PypyLoader.py` из архива ответом `.lm` на файл в Telegram. Для примера установи `dist/Pulse.pypy` и вызови `.pulsecount`. Для кнопок в Telegram нужен настроенный inline-бот. Для разработки держи все файлы `pypy_*.py` рядом.
 
 ```bash
 python3 pypy_build.py doctor example_sdk
@@ -40,7 +44,7 @@ python3 pypy_build.py dev mybox
 > [!WARNING]
 > **Безопасность.** PypyLoader перехватывает `.lm` и `.dlm`, то есть видит каждый модуль, который вы ставите. Перед установкой прочитайте `PypyLoader.py` и устанавливайте только доверенный код.
 
-## Команды в Telegram (PypyLoader v1.7.0)
+## Команды в Telegram (PypyLoader v1.7.1)
 
 | Команда | Алиас | Что делает |
 |---|---|---|
@@ -116,7 +120,7 @@ my_module/
   python3 pypy_build.py config set owner @author
   python3 pypy_build.py config show
   ```
-* **Команды `pypy_build.py` (v0.9.0):**
+* **Команды `pypy_build.py` (v0.9.1):**
   ```bash
   python3 pypy_build.py <source> [-o OUT] [--format native|wrapper] [--sign-key KEY] [--protect] [--lock-ids ID1,ID2] [--watermark] [--expires-in 90d] [--revoke-url URL] [--update-url URL] [--optimize-assets] [--version-from-git]
   python3 pypy_build.py repo <source> [-o DIR] [--repo-url https://github.com/user/repo] [--tags ui,game] [--banner URL] [--zip repo.zip] [--sign-key KEY]
@@ -168,7 +172,7 @@ python3 pypy_build.py check-wm suspect.py --ref dist/MyMod.fp.json --key dev.pyp
 В Telegram можно быстро проверить файл или ссылку командой `.pypywm` (обычный `.pypyinfo` вотермарки не показывает).
 
 
-## Экосистема v0.9.0 / PypyLoader v1.7.0
+## Экосистема v0.9.1 / PypyLoader v1.7.1
 
 * **Видимый авторский бренд (`brand`):** настрой один раз (`pypy_build.py brand set badge "⚡ XD"` и `brand set channel https://t.me/plugin_XD`), либо положи `brand.json` / `# meta brand_badge:` в модуль. При подписании Ed25519 бренд защищён от подделки, показывается в `PypyHub`, `.pypyinfo`, `.pypystatus` и доступен внутри модуля как `from . import BRAND` и `self.pypy_brand_html()`.
 * **PypyGuard (песочница):** в реальном времени блокирует для непроверенных `.pypy` запуск процессов (`subprocess`/`os.system`), чтение `.session`/`.pypykey`, доступ к `client.session` и запись вне своей `DATA_DIR` (`.pypyguard`).
@@ -201,8 +205,8 @@ PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 /data/data/com.termux/files/usr/bin/py
 
 ## Файлы
 
-* `pypy_build.py` (v0.9.0) — CLI SDK;
-* `PypyLoader.py` (v1.7.0) и `PypyLoader.wrapper.pypy` — модуль-установщик для Heroku;
+* `pypy_build.py` (v0.9.1) — CLI SDK;
+* `PypyLoader.py` (v1.7.1) и `PypyLoader.wrapper.pypy` — модуль-установщик для Heroku;
 * `pypy_sdk.py` и `pypy_preview.py` — SDK и локальное выполнение команд
 * `example_sdk/`, `dist/Pulse.pypy`, `dist/Pulse.wrapper.pypy` — счётчик с кнопками и пример сценария
 * `example/` и `dist/` — демо-модуль с `banner.png`, `icon.png`, `demo.png` и `CHANGELOG.md`;

@@ -15,7 +15,7 @@ from pathlib import Path
 from .. import utils
 from . import ASSETS_DIR, DATA_DIR
 
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 _log = logging.getLogger(__name__)
 
 

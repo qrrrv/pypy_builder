@@ -22,3 +22,4 @@ jobs:
         run: |
           python3 tests/test_limits.py
           python3 tests/test_dev.py
+          python3 tests/test_features.py

@@ -1,7 +1,7 @@
 # meta developer: @JavaScript_XD
 # scope: heroku_min 2.2.0
 
-"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.5.0 / PypyBuilder v0.7.0).
+"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.6.0 / PypyBuilder v0.8.0).
 
 Модуль-расширение загрузчика. Перехватывает .lm и .dlm, обучая их ставить
 настоящие zip-архивы .pypy (с исходниками, ассетами и libs/) из файлов, прямых URL
@@ -46,6 +46,8 @@ import logging
 import os
 import pathlib
 import re
+import mimetypes
+import secrets
 import shutil
 import stat
 import subprocess
@@ -86,6 +88,14 @@ WM_PNG_MAGIC = b"PYWM1\x00"
 ZW_ALPHABET = ("\u200b", "\u200c", "\u200d", "\u2060")
 ZW_START = "\u2060\u200b\u200d\u200c\u2060"
 ZW_END = "\u2060\u200c\u200d\u200b\u2060"
+ADVISORY_FORMAT = "heroku-pypy-advisory"
+ADVISORY_VERSION = 1
+ADVISORY_DOMAIN = "heroku-pypy-advisory-v1"
+WEBAPP_DIR_NAME = "webapp"
+WEBAPP_ENTRY_NAME = "webapp/index.html"
+MAX_GUARD_EVENTS = 30
+FLOOD_WARN_RPM = 20
+FLOOD_CRIT_RPM = 45
 
 # --- Лимиты безопасности (держи в синхроне с pypy_build.py) -----------------
 MAX_ARCHIVE_BYTES = 20 * 1024 * 1024  # сам .pypy-файл
@@ -180,7 +190,7 @@ _META_UPDATE_URL_RE = re.compile(
 )
 _URL_FIND_RE = re.compile(r"https?://[^\s<>\"']+")
 
-__version__ = (1, 5, 0)
+__version__ = (1, 6, 0)
 
 
 class ArchiveRejected(ValueError):
@@ -357,6 +367,10 @@ def _canonical_signing_payload(
     }
     if manifest_raw.get("protected") is not None:
         signed_manifest["protected"] = manifest_raw["protected"]
+    if manifest_raw.get("brand") is not None:
+        signed_manifest["brand"] = manifest_raw["brand"]
+    if manifest_raw.get("webapp") is not None:
+        signed_manifest["webapp"] = manifest_raw["webapp"]
     if use_v2 or signed_at is not None or expires_at is not None or revoke_url is not None:
         payload = {
             "domain": SIG_DOMAIN_V2,
@@ -1170,6 +1184,13 @@ def _load_state() -> dict:
         "catalog_cache": {},
         "ui_use_tg_emoji": True,
         "ui_show_banners": True,
+        "guard_mode": "untrusted",
+        "guard_overrides": {},
+        "guard_events": [],
+        "advisories": [],
+        "dismissed_advisories": [],
+        "webapp_port": 0,
+        "webapp_public_url": "",
     }
     if not path.is_file():
         return default
@@ -1216,6 +1237,33 @@ def _load_state() -> dict:
         ),
         "ui_use_tg_emoji": bool(data.get("ui_use_tg_emoji", True)),
         "ui_show_banners": bool(data.get("ui_show_banners", True)),
+        "guard_mode": (
+            str(data.get("guard_mode"))
+            if str(data.get("guard_mode")) in {"off", "untrusted", "all"}
+            else "untrusted"
+        ),
+        "guard_overrides": (
+            data.get("guard_overrides")
+            if isinstance(data.get("guard_overrides"), dict)
+            else {}
+        ),
+        "guard_events": (
+            data.get("guard_events")
+            if isinstance(data.get("guard_events"), list)
+            else []
+        ),
+        "advisories": (
+            data.get("advisories")
+            if isinstance(data.get("advisories"), list)
+            else []
+        ),
+        "dismissed_advisories": (
+            data.get("dismissed_advisories")
+            if isinstance(data.get("dismissed_advisories"), list)
+            else []
+        ),
+        "webapp_port": max(0, min(65535, int(data.get("webapp_port") or 0))),
+        "webapp_public_url": str(data.get("webapp_public_url") or "").strip(),
     }
 
 
@@ -1312,6 +1360,9 @@ def _record_installed_module(
         "metadata": list(manifest.get("metadata") or []),
         "update_url": effective_url,
         "protected": manifest.get("protected"),
+        "brand": manifest.get("brand"),
+        "webapp": manifest.get("webapp"),
+        "killed": False,
         "pinned": pinned,
         "signature_status": sig_result.get("status", "unsigned"),
         "signature_owner": sig_result.get("owner"),
@@ -1474,6 +1525,8 @@ def _parse_manifest(raw: bytes) -> dict:
         "update_url": update_url,
         "signature": signature if isinstance(signature, dict) else None,
         "protected": prot_meta,
+        "brand": manifest.get("brand") if isinstance(manifest.get("brand"), dict) else None,
+        "webapp": manifest.get("webapp") if isinstance(manifest.get("webapp"), dict) else None,
         "_raw": manifest,
     }
 
@@ -2180,6 +2233,8 @@ def _inspect_archive(raw: bytes) -> dict:
 
     return {
         "manifest": manifest,
+        "brand": manifest.get("brand"),
+        "webapp": manifest.get("webapp"),
         "protected": manifest.get("protected"),
         "signature": sig_result,
         "sha256": digest,
@@ -2194,6 +2249,863 @@ def _inspect_archive(raw: bytes) -> dict:
 
 
 # --- Распаковка, shim и сборка мусора ---------------------------------------
+
+
+# ============================================================================
+# v1.6.0: Author Brand, PypyGuard, PypyTop, Kill-Switch, Delta, Mini Apps
+# ============================================================================
+def _format_brand_badge_plain(brand: dict | None, sig_status: str = "unsigned") -> str:
+    if not isinstance(brand, dict):
+        return ""
+    label = str(brand.get("badge") or brand.get("name") or "").strip()
+    if not label:
+        return ""
+    if sig_status == "trusted":
+        return f"✅ {label}"
+    if sig_status == "valid_untrusted":
+        return f"🔐 {label}"
+    return f"🏷 {label}"
+
+
+def _format_brand_badge_rich(
+    brand: dict | None, sig_status: str = "unsigned", use_emoji: bool = True
+) -> _Markup:
+    if not isinstance(brand, dict):
+        return _Markup("")
+    label = str(brand.get("badge") or brand.get("name") or "").strip()
+    if not label:
+        return _Markup("")
+    prefix = "✅ " if sig_status == "trusted" else ("🔐 " if sig_status == "valid_untrusted" else "🏷 ")
+    eid = str(brand.get("emoji_id") or "").strip()
+    if use_emoji and eid.isdigit():
+        return _rich_format(
+            "{p}<tg-emoji emoji-id={eid}>🏷</tg-emoji> {lbl}",
+            p=prefix,
+            eid=eid,
+            lbl=label,
+        )
+    return _rich_format("{p}{lbl}", p=prefix, lbl=label)
+
+
+def _brand_footer_html(brand: dict | None) -> str:
+    if not isinstance(brand, dict):
+        return ""
+    footer = str(brand.get("footer") or "").strip()
+    if not footer:
+        badge = str(brand.get("badge") or "").strip()
+        name = str(brand.get("name") or "").strip()
+        footer = f"{badge} {name}".strip()
+    if not footer:
+        return ""
+    ch = str(brand.get("channel") or "").strip()
+    safe_f = _html_escape(footer)
+    if ch.startswith(("http://", "https://")):
+        return f'<a href="{_html_escape(ch, quote=True)}">{safe_f}</a>'
+    return safe_f
+
+
+# --- PypyTop API Rate Tracker + PypyGuard Runtime Sandbox -------------------
+class _PypyMetrics:
+    """Лёгкий счётчик API-вызовов в окне 60 сек для анти-FloodWait радара PypyTop."""
+
+    def __init__(self):
+        self._calls: dict[str, list[float]] = {}
+
+    def record(self, mod_name: str, api_name: str = "") -> None:
+        now = time.time()
+        bucket = self._calls.setdefault(mod_name, [])
+        bucket.append(now)
+        cutoff = now - 60.0
+        if len(bucket) > 200 or (bucket and bucket[0] < cutoff):
+            self._calls[mod_name] = [t for t in bucket if t >= cutoff]
+
+    def rpm(self, mod_name: str) -> int:
+        now = time.time()
+        cutoff = now - 60.0
+        bucket = self._calls.get(mod_name)
+        if not bucket:
+            return 0
+        recent = [t for t in bucket if t >= cutoff]
+        self._calls[mod_name] = recent
+        return len(recent)
+
+    def all_rpm(self) -> dict[str, int]:
+        return {k: self.rpm(k) for k in list(self._calls)}
+
+
+class _GuardedClientProxy:
+    """Обёртка над Telegram client: считает вызовы для PypyTop и блокирует .session при активном PypyGuard."""
+
+    def __init__(self, real_client, mod_name: str, guarded: bool, guard_mgr, metrics: _PypyMetrics):
+        object.__setattr__(self, "_real", real_client)
+        object.__setattr__(self, "_mod", mod_name)
+        object.__setattr__(self, "_guarded", guarded)
+        object.__setattr__(self, "_guard", guard_mgr)
+        object.__setattr__(self, "_metrics", metrics)
+
+    def __getattr__(self, item: str):
+        mod_name = object.__getattribute__(self, "_mod")
+        guarded = object.__getattribute__(self, "_guarded")
+        guard_mgr = object.__getattribute__(self, "_guard")
+        metrics = object.__getattribute__(self, "_metrics")
+        real = object.__getattribute__(self, "_real")
+
+        if guarded and (item == "session" or "export_session" in item or item == "auth_key"):
+            guard_mgr.log_violation(mod_name, f"client.{item}", "доступ к сессии Telegram заблокирован")
+            raise PermissionError(f"PypyGuard: доступ модуля {mod_name} к client.{item} запрещён")
+
+        attr = getattr(real, item)
+        if callable(attr) and not item.startswith("_"):
+            def _wrapped(*args, **kwargs):
+                metrics.record(mod_name, item)
+                return attr(*args, **kwargs)
+            return _wrapped
+        return attr
+
+    def __call__(self, *args, **kwargs):
+        mod_name = object.__getattribute__(self, "_mod")
+        metrics = object.__getattribute__(self, "_metrics")
+        real = object.__getattribute__(self, "_real")
+        metrics.record(mod_name, "__call__")
+        return real(*args, **kwargs)
+
+
+class _PypyGuardManager:
+    """Файрвол прав в рантайме через sys.addaudithook + _GuardedClientProxy."""
+
+    _SENSITIVE_FILENAMES = (".session", ".session-journal", ".pypykey", "config.json")
+    _BLOCKED_PROC_EVENTS = frozenset(
+        {"os.system", "subprocess.Popen", "os.posix_spawn", "os.exec", "os.spawn"}
+    )
+
+    def __init__(self, metrics: _PypyMetrics):
+        self.metrics = metrics
+        self._packages: dict[str, dict] = {}  # pkg_name -> {class, data_dir, guarded}
+        self._hook_installed = False
+
+    def ensure_hook(self) -> None:
+        if self._hook_installed:
+            return
+        if hasattr(sys, "addaudithook"):
+            sys.addaudithook(self._audit_hook)
+            self._hook_installed = True
+
+    def should_guard(self, class_name: str, sig_status: str = "unsigned") -> bool:
+        state = _load_state()
+        ov = state.get("guard_overrides", {}).get(class_name)
+        if ov == "allow":
+            return False
+        if ov == "deny":
+            return True
+        mode = state.get("guard_mode", "untrusted")
+        if mode == "off":
+            return False
+        if mode == "all":
+            return True
+        return sig_status != "trusted"
+
+    def register_package(self, package: str, class_name: str, data_dir: pathlib.Path, guarded: bool) -> None:
+        self._packages[package] = {
+            "class": class_name,
+            "data_dir": str(pathlib.Path(data_dir).resolve()),
+            "guarded": bool(guarded),
+        }
+        if guarded:
+            self.ensure_hook()
+
+    def set_module_guard(self, class_name: str, guarded: bool) -> None:
+        for info in self._packages.values():
+            if info["class"] == class_name:
+                info["guarded"] = bool(guarded)
+        if guarded:
+            self.ensure_hook()
+
+    def log_violation(self, class_name: str, event: str, detail: str) -> None:
+        try:
+            state = _load_state()
+            evs = state.setdefault("guard_events", [])
+            evs.append(
+                {
+                    "ts": _format_iso_utc(),
+                    "module": class_name,
+                    "event": event,
+                    "detail": str(detail)[:160],
+                }
+            )
+            if len(evs) > MAX_GUARD_EVENTS:
+                del evs[:-MAX_GUARD_EVENTS]
+            _append_history(state, "guard", class_name, f"{event}: {detail}"[:120])
+            _save_state(state)
+        except Exception:
+            pass
+
+    def _find_caller_guarded_pkg(self) -> dict | None:
+        if not self._packages:
+            return None
+        try:
+            frame = sys._getframe(2)
+        except Exception:
+            return None
+        depth = 0
+        while frame is not None and depth < 32:
+            mod_name = frame.f_globals.get("__name__", "")
+            if isinstance(mod_name, str) and mod_name.startswith("heroku._pypy_"):
+                parts = mod_name.split(".")
+                if len(parts) >= 2:
+                    info = self._packages.get(parts[1])
+                    if info and info.get("guarded"):
+                        return info
+            frame = frame.f_back
+            depth += 1
+        return None
+
+    def _audit_hook(self, event: str, args) -> None:
+        if event not in self._BLOCKED_PROC_EVENTS and event != "open":
+            return
+        info = self._find_caller_guarded_pkg()
+        if info is None:
+            return
+        cls_name = info["class"]
+
+        if event in self._BLOCKED_PROC_EVENTS:
+            self.log_violation(cls_name, event, "запуск внешних процессов заблокирован")
+            raise PermissionError(
+                f"PypyGuard: модуль {cls_name} попытался выполнить {event} (заблокировано)"
+            )
+
+        if event == "open" and args:
+            path_arg = args[0]
+            mode_arg = str(args[1]) if len(args) > 1 and args[1] is not None else "r"
+            if isinstance(path_arg, int):
+                return
+            try:
+                p_str = os.fspath(path_arg)
+                if isinstance(p_str, bytes):
+                    p_str = p_str.decode("utf-8", errors="ignore")
+                p_low = p_str.lower()
+                for sens in self._SENSITIVE_FILENAMES:
+                    if p_low.endswith(sens):
+                        self.log_violation(cls_name, "open", f"доступ к {pathlib.Path(p_str).name}")
+                        raise PermissionError(
+                            f"PypyGuard: модулю {cls_name} запрещён доступ к {pathlib.Path(p_str).name}"
+                        )
+                if any(ch in mode_arg for ch in ("w", "a", "x", "+")):
+                    resolved = pathlib.Path(p_str).expanduser().resolve()
+                    allowed_data = pathlib.Path(info["data_dir"]).resolve()
+                    loaded_root = pathlib.Path(loader.LOADED_MODULES_DIR).resolve()
+                    allowed_tmp = pathlib.Path(tempfile.gettempdir()).resolve()
+                    if not resolved.is_relative_to(allowed_data):
+                        if resolved.is_relative_to(loaded_root) or not resolved.is_relative_to(allowed_tmp):
+                            self.log_violation(cls_name, "open(write)", f"запись вне DATA_DIR: {resolved.name}")
+                            raise PermissionError(
+                                f"PypyGuard: запись вне DATA_DIR запрещена для {cls_name} ({resolved})"
+                            )
+            except PermissionError:
+                raise
+            except Exception:
+                return
+
+    def wrap_client(self, client, class_name: str, package: str, data_dir: pathlib.Path, sig_status: str = "unsigned"):
+        guarded = self.should_guard(class_name, sig_status=sig_status)
+        self.register_package(package, class_name, data_dir, guarded)
+        if client is None:
+            return None
+        return _GuardedClientProxy(client, class_name, guarded, self, self.metrics)
+
+
+def _get_guard_and_metrics() -> tuple[_PypyGuardManager, _PypyMetrics]:
+    import heroku as _hk
+
+    metrics = getattr(_hk, "_pypy_metrics", None)
+    if not isinstance(metrics, _PypyMetrics):
+        metrics = _PypyMetrics()
+        _hk._pypy_metrics = metrics
+    guard = getattr(_hk, "_pypy_guard", None)
+    if not isinstance(guard, _PypyGuardManager):
+        guard = _PypyGuardManager(metrics)
+        _hk._pypy_guard = guard
+    return guard, metrics
+
+
+# --- PypyTop Snapshot (asyncio tasks + disk + RSS + Anti-FloodWait) ---------
+def _dir_size_bytes(path: pathlib.Path) -> int:
+    if not path.is_dir():
+        return 0
+    total = 0
+    for p in path.rglob("*"):
+        if p.is_file() and not p.is_symlink():
+            with contextlib.suppress(OSError):
+                total += p.stat().st_size
+    return total
+
+
+def _process_rss_mb() -> float:
+    try:
+        statm = pathlib.Path("/proc/self/statm").read_text(encoding="ascii").split()
+        if len(statm) >= 2:
+            return (int(statm[1]) * os.sysconf("SC_PAGE_SIZE")) / (1024 * 1024)
+    except Exception:
+        pass
+    try:
+        import resource
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return ru / 1024.0
+    except Exception:
+        return 0.0
+
+
+def _collect_pypy_tasks(state: dict) -> list[dict]:
+    pkg_to_cls: dict[str, str] = {}
+    for cls_name, rec in (state.get("modules") or {}).items():
+        if isinstance(rec, dict) and isinstance(rec.get("package"), str):
+            pkg_to_cls[rec["package"]] = cls_name
+
+    results: list[dict] = []
+    try:
+        tasks = list(asyncio.all_tasks())
+    except RuntimeError:
+        return results
+
+    for t in tasks:
+        if t.done():
+            continue
+        owner_mod = None
+        coro = t.get_coro()
+        coro_name = getattr(coro, "__qualname__", None) or getattr(coro, "__name__", None) or t.get_name()
+        coro_mod = getattr(coro, "__module__", "") or ""
+        if isinstance(coro_mod, str) and coro_mod.startswith("heroku._pypy_"):
+            pkg = coro_mod.split(".")[1]
+            owner_mod = pkg_to_cls.get(pkg, pkg)
+        if owner_mod is None:
+            with contextlib.suppress(Exception):
+                for fr in t.get_stack(limit=12):
+                    mn = fr.f_globals.get("__name__", "")
+                    if isinstance(mn, str) and mn.startswith("heroku._pypy_"):
+                        pkg = mn.split(".")[1]
+                        owner_mod = pkg_to_cls.get(pkg, pkg)
+                        break
+        if owner_mod is not None:
+            results.append(
+                {
+                    "id": str(id(t))[-6:],
+                    "full_id": id(t),
+                    "module": owner_mod,
+                    "name": str(coro_name)[:32],
+                    "task": t,
+                }
+            )
+    return results
+
+
+def _collect_pypytop_snapshot(state: dict) -> dict:
+    guard, metrics = _get_guard_and_metrics()
+    installed = _get_installed_panel_items(state)
+    base_pkg = pathlib.Path(loader.LOADED_MODULES_DIR) / NATIVE_ROOT_NAME
+    base_data = pathlib.Path(loader.LOADED_MODULES_DIR) / NATIVE_DATA_ROOT_NAME
+    tasks = _collect_pypy_tasks(state)
+
+    task_counts: dict[str, int] = {}
+    for t in tasks:
+        task_counts[t["module"]] = task_counts.get(t["module"], 0) + 1
+
+    rows: list[dict] = []
+    total_disk = 0
+    for it in installed:
+        cls_name = it["class"]
+        pkg = str(it["rec"].get("package") or "")
+        pkg_sz = _dir_size_bytes(base_pkg / pkg) if pkg else 0
+        data_sz = _dir_size_bytes(base_data / cls_name)
+        total_disk += pkg_sz + data_sz
+        rpm = metrics.rpm(cls_name)
+        flood_icon = "🔴" if rpm >= FLOOD_CRIT_RPM else ("🟡" if rpm >= FLOOD_WARN_RPM else "🟢")
+        rows.append(
+            {
+                "class": cls_name,
+                "name": it["name"],
+                "rpm": rpm,
+                "flood_icon": flood_icon,
+                "tasks": task_counts.get(cls_name, 0),
+                "data_bytes": data_sz,
+                "pkg_bytes": pkg_sz,
+                "guarded": guard.should_guard(cls_name, str(it["rec"].get("signature_status") or "unsigned")),
+            }
+        )
+    rows.sort(key=lambda r: (-r["rpm"], -r["tasks"], -r["data_bytes"], r["class"].lower()))
+    return {
+        "rss_mb": _process_rss_mb(),
+        "total_disk": total_disk,
+        "rows": rows,
+        "tasks": tasks,
+        "guard_events": len(state.get("guard_events") or []),
+    }
+
+
+# --- Signed Kill-Switch & Author Announcements ------------------------------
+def _canonical_advisory_payload(adv: dict) -> bytes:
+    payload = {
+        "domain": ADVISORY_DOMAIN,
+        "format": adv.get("format"),
+        "version": adv.get("version"),
+        "id": adv.get("id"),
+        "module": adv.get("module"),
+        "level": adv.get("level"),
+        "message": adv.get("message"),
+        "kill_sha256": adv.get("kill_sha256"),
+        "kill_version": adv.get("kill_version"),
+        "action": adv.get("action"),
+        "created_at": adv.get("created_at"),
+        "issuer_owner": adv.get("issuer_owner"),
+        "issuer_key_id": adv.get("issuer_key_id"),
+        "issuer_public_key": adv.get("issuer_public_key"),
+    }
+    return json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def _verify_advisory_item(adv: dict, state: dict) -> dict | None:
+    if not isinstance(adv, dict):
+        return None
+    if adv.get("format") != ADVISORY_FORMAT or adv.get("version") != ADVISORY_VERSION:
+        return None
+    level = str(adv.get("level") or "").lower()
+    if level not in {"info", "warn", "critical"}:
+        return None
+    sig_obj = adv.get("signature")
+    pub_b64 = adv.get("issuer_public_key")
+    if (
+        not isinstance(sig_obj, dict)
+        or sig_obj.get("alg") != "ed25519"
+        or not isinstance(sig_obj.get("sig"), str)
+        or not isinstance(pub_b64, str)
+    ):
+        return None
+    try:
+        pub_bytes, canonical_pub, issuer_kid = _decode_ed25519_pubkey(pub_b64)
+        sig_bytes = base64.b64decode(sig_obj["sig"].strip(), validate=True)
+    except Exception:
+        return None
+    if adv.get("issuer_key_id") and adv.get("issuer_key_id") != issuer_kid:
+        return None
+    if _lookup_revoked(state, issuer_kid, canonical_pub) is not None:
+        return None
+    if not _ed25519_verify(pub_bytes, _canonical_advisory_payload(adv), sig_bytes):
+        return None
+
+    trusted_rec = (state.get("trusted_keys") or {}).get(issuer_kid)
+    issuer_trusted = (
+        isinstance(trusted_rec, dict) and trusted_rec.get("public_key") == canonical_pub
+    )
+    return {
+        "id": str(adv.get("id") or ""),
+        "module": str(adv.get("module") or "*"),
+        "level": level,
+        "message": str(adv.get("message") or "")[:300],
+        "kill_sha256": str(adv.get("kill_sha256")).lower() if adv.get("kill_sha256") else None,
+        "kill_version": str(adv.get("kill_version")) if adv.get("kill_version") else None,
+        "action": str(adv.get("action") or "info"),
+        "created_at": str(adv.get("created_at") or ""),
+        "issuer_owner": str(adv.get("issuer_owner") or "unknown"),
+        "issuer_key_id": issuer_kid,
+        "issuer_public_key": canonical_pub,
+        "issuer_trusted": issuer_trusted,
+    }
+
+
+def _advisory_matches_installed(adv: dict, rec: dict) -> bool:
+    mod_target = adv.get("module", "*")
+    cls_name = str(rec.get("class") or "")
+    if mod_target != "*" and mod_target.lower() != cls_name.lower():
+        return False
+    # Проверка авторизации: либо тот же ключ, что подписал модуль, либо доверенный ключ пользователя!
+    same_signer = bool(
+        rec.get("signature_key_id") and rec.get("signature_key_id") == adv.get("issuer_key_id")
+    )
+    if not (same_signer or adv.get("issuer_trusted")):
+        return False
+    k_sha = adv.get("kill_sha256")
+    k_ver = adv.get("kill_version")
+    if k_sha or k_ver:
+        sha_hit = bool(k_sha and str(rec.get("sha256") or "").lower() == k_sha)
+        ver_hit = bool(k_ver and str(rec.get("version_repr") or "").strip() == k_ver.strip())
+        return sha_hit or ver_hit
+    return True
+
+
+def _fetch_repo_advisories_sync(state: dict) -> list[dict]:
+    """Собирает и криптографически проверяет advisories из всех подключённых pypy.json."""
+    repo_urls: set[str] = set(state.get("catalog_repos") or [])
+    for rec in (state.get("modules") or {}).values():
+        if isinstance(rec, dict) and isinstance(rec.get("update_url"), str):
+            u = rec["update_url"]
+            with contextlib.suppress(ValueError):
+                t = _parse_github_repo_target(u)
+                if t.get("kind") == "repo":
+                    repo_urls.add(u)
+
+    found: dict[str, dict] = {}
+    for repo_url in sorted(repo_urls):
+        with contextlib.suppress(ValueError):
+            t = _parse_github_repo_target(repo_url)
+            if t.get("kind") != "repo":
+                continue
+            branches = [t["branch"]] if t.get("branch") else ["main", "master"]
+            prefix = f"{t['subpath'].strip('/')}/" if t.get("subpath", "").strip("/") else ""
+            for br in branches:
+                m_url = f"{GITHUB_RAW_BASE}/{t['owner']}/{t['repo']}/{br}/{prefix}{REPO_MANIFEST_NAME}"
+                try:
+                    raw = _download_url_sync(m_url, timeout=8.0, max_bytes=MAX_REPO_META_BYTES)
+                    doc = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(doc, dict) or not isinstance(doc.get("advisories"), list):
+                    break
+                for raw_adv in doc["advisories"]:
+                    ver = _verify_advisory_item(raw_adv, state)
+                    if ver and ver["id"]:
+                        ver["repo_url"] = repo_url
+                        found[ver["id"]] = ver
+                break
+
+    verified_list = sorted(found.values(), key=lambda x: x.get("created_at", ""), reverse=True)[:20]
+    state["advisories"] = verified_list
+    _save_state(state)
+    return verified_list
+
+
+# --- Delta-Updates (докачка только изменившихся файлов из pypy.json) --------
+def _try_delta_update_sync(
+    repo_url: str, mod_key: str, rec: dict
+) -> tuple[str, bytes | None, dict | None]:
+    """Пытается выполнить delta-обновление по pypy.json:
+    Возвращает ('uptodate'|'delta'|'fallback', zip_bytes_or_None, stats_or_None).
+    """
+    if rec.get("protected"):
+        return "fallback", None, None
+    try:
+        target = _parse_github_repo_target(repo_url)
+    except ValueError:
+        return "fallback", None, None
+    if target.get("kind") != "repo":
+        return "fallback", None, None
+
+    old_pkg = rec.get("package")
+    if not isinstance(old_pkg, str):
+        return "fallback", None, None
+    old_pkg_dir = pathlib.Path(loader.LOADED_MODULES_DIR) / NATIVE_ROOT_NAME / old_pkg
+    if not old_pkg_dir.is_dir():
+        return "fallback", None, None
+
+    owner, repo = target["owner"], target["repo"]
+    branches = [target["branch"]] if target.get("branch") else ["main", "master"]
+    prefix = f"{target['subpath'].strip('/')}/" if target.get("subpath", "").strip("/") else ""
+
+    for br in branches:
+        m_url = f"{GITHUB_RAW_BASE}/{owner}/{repo}/{br}/{prefix}{REPO_MANIFEST_NAME}"
+        try:
+            raw_meta = _download_url_sync(m_url, timeout=10.0, max_bytes=MAX_REPO_META_BYTES)
+            doc = json.loads(raw_meta.decode("utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        mods = doc.get("modules")
+        if not isinstance(mods, dict):
+            return "fallback", None, None
+        entry = mods.get(mod_key)
+        if not isinstance(entry, dict):
+            for k, v in mods.items():
+                if k.lower() == mod_key.lower() and isinstance(v, dict):
+                    entry = v
+                    break
+        if not isinstance(entry, dict):
+            return "fallback", None, None
+        delta = entry.get("delta")
+        if not isinstance(delta, dict) or not isinstance(delta.get("files"), dict):
+            return "fallback", None, None
+
+        if delta.get("archive_sha256") and delta["archive_sha256"] == rec.get("sha256"):
+            return "uptodate", None, None
+
+        delta_base = str(delta.get("base") or "").strip().strip("/")
+        manifest_rel = str(delta.get("manifest") or "").strip().lstrip("/")
+        if not delta_base or not manifest_rel or ".." in delta_base or ".." in manifest_rel:
+            return "fallback", None, None
+
+        # Скачиваем подписанный _pypy_manifest.json
+        man_url = f"{GITHUB_RAW_BASE}/{owner}/{repo}/{br}/{prefix}{manifest_rel}"
+        try:
+            man_bytes = _download_url_sync(man_url, timeout=10.0, max_bytes=MAX_MANIFEST_BYTES)
+        except Exception:
+            return "fallback", None, None
+
+        rebuilt_files: dict[str, bytes] = {NATIVE_MANIFEST_NAME: man_bytes}
+        downloaded_bytes = len(man_bytes)
+        reused_bytes = 0
+        changed_files = 0
+        reused_files = 0
+
+        for rel_path, fmeta in sorted(delta["files"].items()):
+            if not isinstance(fmeta, dict):
+                return "fallback", None, None
+            want_sha = str(fmeta.get("sha256") or "").lower()
+            parts = pathlib.PurePosixPath(rel_path).parts
+            if not parts or ".." in parts or rel_path.startswith(("/", "\\")):
+                return "fallback", None, None
+
+            local_file = old_pkg_dir.joinpath(*parts)
+            reused_ok = False
+            if local_file.is_file() and not local_file.is_symlink():
+                try:
+                    ldata = local_file.read_bytes()
+                    if hashlib.sha256(ldata).hexdigest().lower() == want_sha:
+                        rebuilt_files[rel_path] = ldata
+                        reused_bytes += len(ldata)
+                        reused_files += 1
+                        reused_ok = True
+                except OSError:
+                    pass
+
+            if not reused_ok:
+                f_url = f"{GITHUB_RAW_BASE}/{owner}/{repo}/{br}/{prefix}{delta_base}/{rel_path}"
+                try:
+                    rdata = _download_url_sync(f_url, timeout=DOWNLOAD_TIMEOUT, max_bytes=MAX_FILE_UNPACKED)
+                except Exception:
+                    return "fallback", None, None
+                if want_sha and hashlib.sha256(rdata).hexdigest().lower() != want_sha:
+                    return "fallback", None, None
+                rebuilt_files[rel_path] = rdata
+                downloaded_bytes += len(rdata)
+                changed_files += 1
+
+        # Пересобираем детерминированный zip в памяти (Ed25519 подпись проверяет хэши файлов, а не байты zip!)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name in sorted(rebuilt_files):
+                zi = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = 0o100644 << 16
+                zf.writestr(zi, rebuilt_files[name], compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+
+        full_archive_size = int(delta.get("archive_size") or (downloaded_bytes + reused_bytes))
+        return (
+            "delta",
+            buf.getvalue(),
+            {
+                "downloaded": downloaded_bytes,
+                "reused": reused_bytes,
+                "full_size": full_archive_size,
+                "changed_files": changed_files,
+                "reused_files": reused_files,
+            },
+        )
+    return "fallback", None, None
+
+
+# --- Built-in Telegram Mini Apps Bridge (webapp/ + pure-Python HTTP/JSON) ---
+_PYPY_BRIDGE_JS = r"""(function(){
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get("token") || "";
+  const parts = window.location.pathname.split("/").filter(Boolean);
+  const mod = parts[0] === "app" && parts[1] ? decodeURIComponent(parts[1]) : "";
+  window.PypyBridge = {
+    module: mod,
+    async call(action, payload) {
+      const url = "/api/" + encodeURIComponent(mod) + "/" + encodeURIComponent(action) + "?token=" + encodeURIComponent(token);
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Pypy-Token": token },
+        body: JSON.stringify(payload || {})
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+      return data;
+    }
+  };
+})();
+"""
+
+
+class _PypyWebAppHandle:
+    """Объект self.pypy_webapp, передаваемый в модуль с папкой webapp/."""
+
+    def __init__(self, server, class_name: str, webapp_dir: pathlib.Path):
+        self._server = server
+        self.class_name = class_name
+        self.dir = webapp_dir
+
+    def register(self, action: str, func) -> None:
+        self._server.register_handler(self.class_name, action, func)
+
+    def handler(self, action: str):
+        def _deco(func):
+            self.register(action, func)
+            return func
+        return _deco
+
+    def url(self, public_base: str | None = None) -> str:
+        return self._server.app_url(self.class_name, public_base=public_base)
+
+
+class _PypyWebAppServer:
+    """Встроенный pure-Python asyncio HTTP-сервер и JSON-мост для Mini Apps внутри .pypy."""
+
+    def __init__(self):
+        self.token = secrets.token_urlsafe(18)
+        self._apps: dict[str, pathlib.Path] = {}
+        self._handlers: dict[tuple[str, str], object] = {}
+        self._server = None
+        self.port: int = 0
+
+    @property
+    def running(self) -> bool:
+        return self._server is not None and self.port > 0
+
+    def register_app(self, class_name: str, webapp_dir: pathlib.Path) -> _PypyWebAppHandle:
+        self._apps[class_name] = pathlib.Path(webapp_dir).resolve()
+        if (class_name, "ping") not in self._handlers:
+            self._handlers[(class_name, "ping")] = lambda payload: {
+                "ok": True,
+                "module": class_name,
+                "echo": payload,
+                "ts": _format_iso_utc(),
+            }
+        return _PypyWebAppHandle(self, class_name, self._apps[class_name])
+
+    def register_handler(self, class_name: str, action: str, func) -> None:
+        self._handlers[(class_name, action.strip())] = func
+
+    def app_url(self, class_name: str, public_base: str | None = None) -> str:
+        state = _load_state()
+        base = (public_base or state.get("webapp_public_url") or "").strip().rstrip("/")
+        if not base:
+            base = f"http://127.0.0.1:{self.port}"
+        return f"{base}/app/{urllib.parse.quote(class_name)}/index.html?token={urllib.parse.quote(self.token)}"
+
+    async def start(self, port: int = 0) -> int:
+        if self.running:
+            return self.port
+        self._server = await asyncio.start_server(self._handle_conn, "127.0.0.1", port)
+        sockets = self._server.sockets
+        if sockets:
+            self.port = int(sockets[0].getsockname()[1])
+        return self.port
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            with contextlib.suppress(Exception):
+                await self._server.wait_closed()
+        self._server = None
+        self.port = 0
+
+    async def _send_resp(
+        self, writer: asyncio.StreamWriter, status: int, body: bytes, ctype: str = "application/json; charset=utf-8"
+    ) -> None:
+        reason = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 500: "Error"}.get(status, "OK")
+        hdr = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: {ctype}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(hdr + body)
+        await writer.drain()
+
+    async def _handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+            lines = raw_hdr.decode("utf-8", errors="replace").split("\r\n")
+            req_parts = lines[0].split(" ")
+            if len(req_parts) < 2:
+                await self._send_resp(writer, 400, b'{"error":"bad request"}')
+                return
+            method, full_target = req_parts[0].upper(), req_parts[1]
+            headers = {}
+            for ln in lines[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+
+            clen = int(headers.get("content-length") or "0")
+            body = b""
+            if 0 < clen <= 256 * 1024:
+                body = await asyncio.wait_for(reader.readexactly(clen), timeout=5.0)
+
+            parsed = urllib.parse.urlsplit(full_target)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            req_token = headers.get("x-pypy-token") or (qs.get("token") or [""])[0]
+
+            if path == "/pypy-bridge.js":
+                await self._send_resp(
+                    writer, 200, _PYPY_BRIDGE_JS.encode("utf-8"), "application/javascript; charset=utf-8"
+                )
+                return
+
+            if path.startswith("/api/"):
+                if not hmac.compare_digest(req_token, self.token):
+                    await self._send_resp(writer, 403, b'{"error":"invalid bridge token"}')
+                    return
+                segs = [urllib.parse.unquote(s) for s in path.split("/") if s]
+                if len(segs) != 3:
+                    await self._send_resp(writer, 404, b'{"error":"bad api path"}')
+                    return
+                _api, mod_name, action = segs
+                fn = self._handlers.get((mod_name, action))
+                if not callable(fn):
+                    await self._send_resp(writer, 404, b'{"error":"handler not found"}')
+                    return
+                payload = json.loads(body.decode("utf-8")) if body else {}
+                res = fn(payload)
+                if asyncio.iscoroutine(res):
+                    res = await res
+                await self._send_resp(writer, 200, json.dumps(res, ensure_ascii=False).encode("utf-8"))
+                return
+
+            if path.startswith("/app/"):
+                if not hmac.compare_digest(req_token, self.token):
+                    await self._send_resp(writer, 403, b'{"error":"invalid app token"}')
+                    return
+                segs = [urllib.parse.unquote(s) for s in path.split("/") if s]
+                if len(segs) < 2:
+                    await self._send_resp(writer, 404, b"Not Found", "text/plain")
+                    return
+                mod_name = segs[1]
+                rel_parts = segs[2:] or ["index.html"]
+                root_dir = self._apps.get(mod_name)
+                if root_dir is None or ".." in rel_parts:
+                    await self._send_resp(writer, 404, b"App Not Found", "text/plain")
+                    return
+                target_file = root_dir.joinpath(*rel_parts).resolve()
+                if not target_file.is_relative_to(root_dir) or not target_file.is_file():
+                    await self._send_resp(writer, 404, b"File Not Found", "text/plain")
+                    return
+                ctype = mimetypes.guess_type(target_file.name)[0] or "application/octet-stream"
+                await self._send_resp(writer, 200, target_file.read_bytes(), ctype)
+                return
+
+            await self._send_resp(writer, 404, b'{"error":"not found"}')
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                await self._send_resp(writer, 500, json.dumps({"error": str(exc)}).encode("utf-8"))
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+
+def _get_webapp_server() -> _PypyWebAppServer:
+    import heroku as _hk
+
+    srv = getattr(_hk, "_pypy_webapp_server", None)
+    if not isinstance(srv, _PypyWebAppServer):
+        srv = _PypyWebAppServer()
+        _hk._pypy_webapp_server = srv
+    return srv
+
+
 def _marker_matches(
     marker: pathlib.Path,
     digest: str,
@@ -2281,6 +3193,8 @@ def _extract_native(
                     "update_url": manifest.get("update_url"),
                     "protected": is_prot,
                     "lock_mode": prot_meta.get("lock_mode") if prot_meta else None,
+                    "brand": manifest.get("brand"),
+                    "webapp": manifest.get("webapp"),
                 },
                 ensure_ascii=False,
             ),
@@ -2294,7 +3208,7 @@ def _extract_native(
     return target
 
 
-def _render_protected_shim(manifest: dict, package: str, prot_meta: dict) -> str:
+def _render_protected_shim(manifest: dict, package: str, prot_meta: dict, sig_status: str = "unsigned") -> str:
     """Генерирует RAM-only shim: расшифровывает _pypy_protected.bin только в памяти через MetaPathFinder."""
     meta = "\n".join(manifest["metadata"])
     if meta:
@@ -2466,14 +3380,34 @@ def _render_protected_shim(manifest: dict, package: str, prot_meta: dict) -> str
         + "        if callable(_pypy_orig_ready):\n"
         + "            return await _pypy_orig_ready(self, client, db)\n"
         + f"    {class_name}.client_ready = _pypy_guard_ready\n"
+        + f"_pypy_brand = {manifest.get('brand')!r}\n"
+        + "_pypy_pkg.BRAND = _pypy_brand\n"
+        + '_pypy_pkg.WEBAPP_DIR = _PYPY_PKG_DIR / "webapp"\n'
+        + f'if not hasattr({class_name}, "pypy_brand"):\n'
+        + f"    {class_name}.pypy_brand = _pypy_brand\n"
+        + f'if not hasattr({class_name}, "pypy_brand_html"):\n'
+        + f'    {class_name}.pypy_brand_html = lambda self: (_pypy_brand.get("footer") or _pypy_brand.get("badge") or _pypy_brand.get("name") or "") if isinstance(_pypy_brand, dict) else ""\n'
+        + '_pypy_wa_srv = getattr(_pypy_heroku, "_pypy_webapp_server", None)\n'
+        + 'if _pypy_wa_srv is not None and (_PYPY_PKG_DIR / "webapp" / "index.html").is_file():\n'
+        + f'    {class_name}.pypy_webapp = _pypy_wa_srv.register_app(_PYPY_CLASS, _PYPY_PKG_DIR / "webapp")\n'
+        + '_pypy_gm = getattr(_pypy_heroku, "_pypy_guard", None)\n'
+        + "if _pypy_gm is not None:\n"
+        + f'    _pypy_orig_cr2 = getattr({class_name}, "client_ready", None)\n'
+        + "    async def _pypy_guarded_cr2(self, client=None, db=None):\n"
+        + f"        _wrapped_c = _pypy_gm.wrap_client(client, _PYPY_CLASS, _PYPY_PACKAGE, _PYPY_DATA_DIR, {sig_status!r})\n"
+        + "        if _wrapped_c is not None:\n"
+        + "            self.client = _wrapped_c\n"
+        + "        if callable(_pypy_orig_cr2):\n"
+        + "            return await _pypy_orig_cr2(self, _wrapped_c, db)\n"
+        + f"    {class_name}.client_ready = _pypy_guarded_cr2\n"
         + "del _pypy_load_ram_codes, _pypy_codes\n"
     )
 
 
-def _render_shim(manifest: dict, package: str) -> str:
+def _render_shim(manifest: dict, package: str, sig_status: str = "unsigned") -> str:
     prot_meta = manifest.get("protected")
     if isinstance(prot_meta, dict):
-        return _render_protected_shim(manifest, package, prot_meta)
+        return _render_protected_shim(manifest, package, prot_meta, sig_status=sig_status)
 
     meta = "\n".join(manifest["metadata"])
     if meta:
@@ -2518,6 +3452,26 @@ def _render_shim(manifest: dict, package: str) -> str:
         + f"{class_name} = getattr(_pypy_module, _PYPY_CLASS)\n"
         + f'if not hasattr({class_name}, "pypy_data_dir"):\n'
         + f"    {class_name}.pypy_data_dir = _PYPY_DATA_DIR\n"
+        + f"_pypy_brand = {manifest.get('brand')!r}\n"
+        + "_pypy_pkg.BRAND = _pypy_brand\n"
+        + '_pypy_pkg.WEBAPP_DIR = _PYPY_PKG_DIR / "webapp"\n'
+        + f'if not hasattr({class_name}, "pypy_brand"):\n'
+        + f"    {class_name}.pypy_brand = _pypy_brand\n"
+        + f'if not hasattr({class_name}, "pypy_brand_html"):\n'
+        + f'    {class_name}.pypy_brand_html = lambda self: (_pypy_brand.get("footer") or _pypy_brand.get("badge") or _pypy_brand.get("name") or "") if isinstance(_pypy_brand, dict) else ""\n'
+        + '_pypy_wa_srv = getattr(_pypy_heroku, "_pypy_webapp_server", None)\n'
+        + 'if _pypy_wa_srv is not None and (_PYPY_PKG_DIR / "webapp" / "index.html").is_file():\n'
+        + f'    {class_name}.pypy_webapp = _pypy_wa_srv.register_app(_PYPY_CLASS, _PYPY_PKG_DIR / "webapp")\n'
+        + '_pypy_gm = getattr(_pypy_heroku, "_pypy_guard", None)\n'
+        + "if _pypy_gm is not None:\n"
+        + f'    _pypy_orig_cr = getattr({class_name}, "client_ready", None)\n'
+        + "    async def _pypy_guarded_cr(self, client=None, db=None):\n"
+        + f"        _wrapped_c = _pypy_gm.wrap_client(client, _PYPY_CLASS, _PYPY_PACKAGE, _PYPY_DATA_DIR, {sig_status!r})\n"
+        + "        if _wrapped_c is not None:\n"
+        + "            self.client = _wrapped_c\n"
+        + "        if callable(_pypy_orig_cr):\n"
+        + "            return await _pypy_orig_cr(self, _wrapped_c, db)\n"
+        + f"    {class_name}.client_ready = _pypy_guarded_cr\n"
     )
 
 
@@ -2774,6 +3728,8 @@ def _fetch_catalog_repo_sync(repo_url: str) -> tuple[list[dict], str | None]:
         commands: list[str] | None = None,
         tags: list[str] | None = None,
         has_native: bool = False,
+        brand: dict | None = None,
+        webapp: dict | None = None,
     ) -> dict:
         return {
             "id": _short_id(f"{repo_url}::{mod_name}"),
@@ -2790,6 +3746,8 @@ def _fetch_catalog_repo_sync(repo_url: str) -> tuple[list[dict], str | None]:
             "commands": [str(c) for c in (commands or []) if str(c).strip()][:10],
             "tags": [str(t) for t in (tags or []) if str(t).strip()][:6],
             "has_native": bool(has_native),
+            "brand": brand if isinstance(brand, dict) else None,
+            "webapp": webapp if isinstance(webapp, dict) else None,
         }
 
     # 1. pypy.json (быстро, богатое описание для витрины)
@@ -2842,6 +3800,8 @@ def _fetch_catalog_repo_sync(repo_url: str) -> tuple[list[dict], str | None]:
                         commands=entry.get("commands") if isinstance(entry.get("commands"), list) else [],
                         tags=entry.get("tags") if isinstance(entry.get("tags"), list) else [],
                         has_native=is_native,
+                        brand=entry.get("brand") if isinstance(entry.get("brand"), dict) else None,
+                        webapp=entry.get("webapp") if isinstance(entry.get("webapp"), dict) else None,
                     )
                 )
         else:
@@ -3118,20 +4078,117 @@ def _panel_header(close_action: str, subtitle: str, use_emoji: bool) -> _Markup:
 def _panel_nav(active: str, mod_cnt: int, cat_cnt: int, use_emoji: bool) -> _Markup:
     m_lbl = f"• Модули ({mod_cnt})" if active == "modules" else f"Модули ({mod_cnt})"
     c_lbl = f"• Витрина ({cat_cnt})" if active == "catalog" else f"Витрина ({cat_cnt})"
+    t_lbl = "• 📊 Топ" if active == "top" else "📊 Топ"
     l_lbl = "• Лог" if active == "log" else "Лог"
     return _rich_format(
         '<tg-button-row align="center">'
         '<tg-button type="callback_data" data="pypyui_tab_modules">{m_lbl}</tg-button>'
         '<tg-button type="callback_data" data="pypyui_tab_catalog">{c_lbl}</tg-button>'
+        '<tg-button type="callback_data" data="pypyui_tab_top">{t_lbl}</tg-button>'
         '<tg-button type="callback_data" data="pypyui_tab_log">{hist} {l_lbl}</tg-button>'
         '<tg-button type="callback_data" data="pypyui_tab_settings">{gear}</tg-button>'
         "</tg-button-row>",
         m_lbl=m_lbl,
         c_lbl=c_lbl,
+        t_lbl=t_lbl,
         l_lbl=l_lbl,
         hist=_panel_icon("history", use_emoji),
         gear=_panel_icon("settings", use_emoji),
     )
+
+
+def _render_panel_top(state: dict, installed_cnt: int, catalog_cnt: int, *, status_text: str = "") -> _Markup:
+    use_emoji = bool(state.get("ui_use_tg_emoji", True))
+    snap = _collect_pypytop_snapshot(state)
+    wa_srv = _get_webapp_server()
+    header = _panel_header(
+        "tab_modules",
+        f"PypyTop • RAM {snap['rss_mb']:.1f} МБ • Диск {_human_size(snap['total_disk'])}",
+        use_emoji,
+    )
+    parts: list[_Markup] = [header]
+
+    guard_mode = state.get("guard_mode", "untrusted")
+    wa_s = f"порт {wa_srv.port}" if wa_srv.running else "выкл"
+    parts.append(
+        _rich_format(
+            "<aside>"
+            "🛡 <b>PypyGuard:</b> <code>{gm}</code> (блоков: <b>{ge}</b>) • "
+            "🌐 <b>Mini Apps:</b> <code>{wa}</code> • "
+            "⚙️ Задач: <b>{tc}</b>"
+            "{st}</aside>",
+            gm=guard_mode,
+            ge=snap["guard_events"],
+            wa=wa_s,
+            tc=len(snap["tasks"]),
+            st=(_rich_format("<br/><i>{s}</i>", s=status_text) if status_text else _Markup("")),
+        )
+    )
+
+    if snap["rows"]:
+        rows = [
+            _Markup(
+                '<tr><th align="left">Модуль</th>'
+                '<th align="center">API/мин</th>'
+                '<th align="center">Задачи</th>'
+                '<th align="right">DATA</th></tr>'
+            )
+        ]
+        for r in snap["rows"][:8]:
+            g_mark = " 🛡" if r["guarded"] else ""
+            rows.append(
+                _rich_format(
+                    "<tr>"
+                    "<td><b>{name}</b>{gm}</td>"
+                    '<td align="center">{fi} <code>{rpm}</code></td>'
+                    '<td align="center"><code>{t}</code></td>'
+                    '<td align="right"><code>{ds}</code></td>'
+                    "</tr>",
+                    name=r["name"],
+                    gm=g_mark,
+                    fi=r["flood_icon"],
+                    rpm=r["rpm"],
+                    t=r["tasks"],
+                    ds=_human_size(r["data_bytes"]),
+                )
+            )
+        parts.append(_Markup("<table bordered compact>\n" + "\n".join(rows) + "\n</table>"))
+    else:
+        parts.append(_Markup("<aside><i>Активных .pypy-модулей пока нет.</i></aside>"))
+
+    if snap["tasks"]:
+        t_rows = [
+            _Markup(
+                '<tr><th align="left">Фоновая задача</th>'
+                '<th align="left">Модуль</th>'
+                '<th align="right">Действие</th></tr>'
+            )
+        ]
+        for tk in snap["tasks"][:6]:
+            t_rows.append(
+                _rich_format(
+                    "<tr>"
+                    "<td><code>{nm}</code></td>"
+                    "<td><b>{md}</b></td>"
+                    '<td align="right"><tg-button type="callback_data" data="pypyui_killt_{tid}" style="danger">🛑 Убить</tg-button></td>'
+                    "</tr>",
+                    nm=tk["name"],
+                    md=tk["module"],
+                    tid=tk["id"],
+                )
+            )
+        parts.append(_Markup("<table bordered compact>\n" + "\n".join(t_rows) + "\n</table>"))
+
+    parts.append(
+        _Markup(
+            '<tg-button-row align="center">'
+            '<tg-button type="callback_data" data="pypyui_tab_top">🔄 Обновить</tg-button>'
+            '<tg-button type="callback_data" data="pypyui_sync_adv">📢 Объявления</tg-button>'
+            "</tg-button-row>"
+        )
+    )
+    parts.append(_panel_nav("top", installed_cnt, catalog_cnt, use_emoji))
+    return _Markup("\n".join(parts))
 
 
 def _render_panel_modules(
@@ -3152,6 +4209,24 @@ def _render_panel_modules(
     if show_banners and PANEL_DEFAULT_BANNER.startswith("https://"):
         parts.append(
             _rich_format('<blockquote><img src="{url}"/></blockquote>', url=PANEL_DEFAULT_BANNER)
+        )
+
+    # Подписанные объявления / Kill-Switch от авторов
+    dismissed = set(state.get("dismissed_advisories") or [])
+    active_advs = [
+        a for a in (state.get("advisories") or [])
+        if isinstance(a, dict) and a.get("id") not in dismissed
+    ]
+    for adv in active_advs[:2]:
+        icon_lv = "🚨" if adv.get("level") == "critical" else ("⚠️" if adv.get("level") == "warn" else "📢")
+        parts.append(
+            _rich_format(
+                "<aside>{ic} <b>[{mod}]</b> {msg}<br/><i>Подпись: {own}</i></aside>",
+                ic=icon_lv,
+                mod=adv.get("module", "*"),
+                msg=adv.get("message", ""),
+                own=adv.get("issuer_owner", "?"),
+            )
         )
 
     orphans = _find_orphans() or []
@@ -3299,6 +4374,16 @@ def _render_panel_mod_detail(
             v="Доступен ⏪" if has_prev else "Нет снимка",
         ),
     ]
+    brand = rec.get("brand") if isinstance(rec.get("brand"), dict) else None
+    if brand:
+        b_badge = _format_brand_badge_rich(brand, sig_st, use_emoji=use_emoji)
+        rows.append(
+            _rich_format('<tr><th align="left">Бренд автора</th><td align="right">{v}</td></tr>', v=b_badge)
+        )
+    if isinstance(rec.get("webapp"), dict):
+        rows.append(
+            _Markup('<tr><th align="left">Mini App</th><td align="right">🌐 Встроен (<code>webapp/</code>)</td></tr>')
+        )
     if upd_url:
         short_u = upd_url if len(upd_url) <= 44 else (upd_url[:41] + "...")
         rows.append(
@@ -3499,6 +4584,14 @@ def _render_panel_cat_detail(
     if item.get("commands"):
         cmds_s = ", ".join(f".{c}" for c in item["commands"][:8])
         meta_lines.append(_rich_format("Команды: <code>{c}</code>", c=cmds_s))
+    c_brand = item.get("brand") if isinstance(item.get("brand"), dict) else None
+    if c_brand:
+        b_tag = _format_brand_badge_rich(c_brand, "unsigned", use_emoji=use_emoji)
+        meta_lines.append(_rich_format("Бренд: <b>{b}</b>", b=b_tag))
+        if c_brand.get("tagline"):
+            meta_lines.append(_rich_format("<i>{tl}</i>", tl=c_brand["tagline"]))
+    if isinstance(item.get("webapp"), dict):
+        meta_lines.append(_Markup("Mini App: <b>🌐 Встроен (webapp/)</b>"))
     if item.get("tags"):
         tags_s = " ".join(f"#{t}" for t in item["tags"][:6])
         meta_lines.append(_rich_format("Теги: <code>{t}</code>", t=tags_s))
@@ -3645,6 +4738,8 @@ def _render_panel_settings(
             "<table bordered>"
             '<tr><th valign="middle">🔐 Строгий режим (Ed25519)</th>'
             '<th align="right" valign="middle"><tg-button type="callback_data" data="pypyui_t_strict">{st}</tg-button></th></tr>'
+            '<tr><th valign="middle">🛡 PypyGuard (песочница)</th>'
+            '<th align="right" valign="middle"><tg-button type="callback_data" data="pypyui_t_guard">{gm}</tg-button></th></tr>'
             '<tr><th valign="middle">🔔 Уведомления об обновах</th>'
             '<th align="right" valign="middle"><tg-button type="callback_data" data="pypyui_t_notify">{nt}</tg-button></th></tr>'
             '<tr><th valign="middle">🖼 Баннеры в панели</th>'
@@ -3657,6 +4752,7 @@ def _render_panel_settings(
             '<th align="right" valign="middle"><tg-button type="callback_data" data="pypyui_sync_rev">Синхр. ({rs})</tg-button></th></tr>'
             "</table>",
             st="Вкл" if strict_on else "Выкл",
+            gm=str(state.get("guard_mode", "untrusted")),
             nt="Вкл" if notify_on else "Выкл",
             bn="Вкл" if show_banners else "Выкл",
             em="Вкл" if use_emoji else "Выкл",
@@ -3694,7 +4790,7 @@ def _panel_callback_decorator():
 
 @loader.tds
 class PypyLoader(loader.Module):
-    """Установщик нативных .pypy-архивов + Rich-панель и Витрина PypyHub (v1.5.0)"""
+    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.6.0)"""
 
     strings = {
         "name": "PypyLoader",
@@ -3813,6 +4909,8 @@ class PypyLoader(loader.Module):
     async def client_ready(self, client=None, db=None):
         self._panel_win = self._new_panel_win()
         self._notify_task = None
+        _get_guard_and_metrics()
+        _get_webapp_server()
         try:
             state = _load_state()
             if state.get("notify_enabled"):
@@ -3822,6 +4920,8 @@ class PypyLoader(loader.Module):
 
     async def on_unload(self):
         await self._release_panel_form()
+        with contextlib.suppress(Exception):
+            await _get_webapp_server().stop()
         task = getattr(self, "_notify_task", None)
         if task is not None and not task.done():
             task.cancel()
@@ -4091,7 +5191,7 @@ class PypyLoader(loader.Module):
 
         try:
             _extract_native(raw, manifest, package, digest)
-            shim = _render_shim(manifest, package)
+            shim = _render_shim(manifest, package, sig_status=str(sig_result.get("status") or "unsigned"))
         except ArchiveRejected as exc:
             await utils.answer(
                 message,
@@ -4170,9 +5270,24 @@ class PypyLoader(loader.Module):
                 return
             url = rec["update_url"]
             await utils.answer(message, self.strings["downloading_url"])
+            delta_stats = None
+            raw = None
             try:
-                resolved = await asyncio.to_thread(_resolve_smart_url_sync, url)
-                raw = await asyncio.to_thread(_download_url_sync, resolved)
+                d_mode, d_raw, d_stats = await asyncio.to_thread(
+                    _try_delta_update_sync, url, mod_key, rec
+                )
+                if d_mode == "uptodate":
+                    await utils.answer(
+                        message,
+                        self.strings["update_uptodate"].format(utils.escape_html(mod_key)),
+                    )
+                    return
+                if d_mode == "delta" and d_raw:
+                    raw = d_raw
+                    delta_stats = d_stats
+                else:
+                    resolved = await asyncio.to_thread(_resolve_smart_url_sync, url)
+                    raw = await asyncio.to_thread(_download_url_sync, resolved)
             except ArchiveRejected as exc:
                 await utils.answer(
                     message,
@@ -4210,11 +5325,27 @@ class PypyLoader(loader.Module):
                 prev_trusted_key=prev_trusted,
                 event_name="update",
             )
-            if ok and changelog:
+            if ok and (changelog or delta_stats):
+                delta_line = ""
+                if delta_stats:
+                    saved_pct = (
+                        max(0, int((1.0 - delta_stats["downloaded"] / max(1, delta_stats["full_size"])) * 100))
+                    )
+                    delta_line = (
+                        f"\n⚡ <b>Delta-обновление:</b> скачано {_human_size(delta_stats['downloaded'])} "
+                        f"из {_human_size(delta_stats['full_size'])} (экономия {saved_pct}%, "
+                        f"изменено {delta_stats['changed_files']} ф., из кэша {delta_stats['reused_files']} ф.)"
+                    )
+                ch_block = (
+                    f"\n\n📝 <b>Что нового:</b>\n<pre>{utils.escape_html(changelog)}</pre>"
+                    if changelog
+                    else ""
+                )
                 await utils.answer(
                     message,
-                    f"🔄 <b>Обновлён <code>{utils.escape_html(mod_key)}</code></b>\n\n"
-                    f"📝 <b>Что нового:</b>\n<pre>{utils.escape_html(changelog)}</pre>",
+                    f"🔄 <b>Обновлён <code>{utils.escape_html(mod_key)}</code></b>"
+                    + delta_line
+                    + ch_block,
                 )
             return
 
@@ -5443,6 +6574,19 @@ class PypyLoader(loader.Module):
             )
         if info["has_libs"]:
             lines.append("• Библиотеки: <b>встроенная папка <code>libs/</code></b>")
+        if isinstance(info.get("brand"), dict):
+            br = info["brand"]
+            b_lbl = _format_brand_badge_plain(br, str(info["signature"].get("status") or "unsigned"))
+            b_line = f"• Бренд: <b>{utils.escape_html(b_lbl)}</b>"
+            if br.get("channel"):
+                b_line += f' (<a href="{utils.escape_html(br["channel"])}">канал</a>)'
+            lines.append(b_line)
+            if br.get("tagline"):
+                lines.append(f"  <i>{utils.escape_html(br['tagline'])}</i>")
+        if isinstance(info.get("webapp"), dict):
+            lines.append(
+                f"• Mini App: 🌐 <b>встроен</b> (<code>{utils.escape_html(info['webapp'].get('entry', 'webapp/index.html'))}</code>)"
+            )
         if info.get("protected"):
             pr = info["protected"]
             ob = "AST + RAM-шифрование" if pr.get("obfuscated") else "RAM-шифрование"
@@ -5574,6 +6718,11 @@ class PypyLoader(loader.Module):
                                 tags.append("⌛expired")
                         except ValueError:
                             pass
+                    b_obj = rec.get("brand") or data.get("brand")
+                    if isinstance(b_obj, dict) and (b_obj.get("badge") or b_obj.get("name")):
+                        tags.append(str(b_obj.get("badge") or b_obj.get("name"))[:16])
+                    if isinstance(rec.get("webapp") or data.get("webapp"), dict):
+                        tags.append("🌐webapp")
                     if rec.get("protected") or data.get("protected"):
                         tags.append("🔒")
                     if rec.get("pinned"):
@@ -5657,7 +6806,7 @@ class PypyLoader(loader.Module):
             digest = hashlib.sha256(raw).hexdigest()
             package = _package_name(manifest["class"], digest)
             _extract_native(raw, manifest, package, digest)
-            shim = _render_shim(manifest, package)
+            shim = _render_shim(manifest, package, sig_status=str(sig_result.get("status") or "unsigned"))
         except (ArchiveRejected, ValueError) as exc:
             return False, str(exc)
         except Exception as exc:
@@ -5741,6 +6890,9 @@ class PypyLoader(loader.Module):
 
         if view == "repos":
             return _render_panel_repos(state, status_text=status_text)
+
+        if view == "top":
+            return _render_panel_top(state, len(installed), len(cat_items), status_text=status_text)
 
         if view == "log":
             return _render_panel_log(state, len(installed), len(cat_items))
@@ -6022,6 +7174,53 @@ class PypyLoader(loader.Module):
             await self._panel_show("repos")
             return None
 
+        if data == "pypyui_tab_top":
+            win["status"] = ""
+            await self._panel_show("top")
+            return None
+
+        if data.startswith("pypyui_killt_"):
+            tid = data[len("pypyui_killt_") :]
+            state = _load_state()
+            killed = False
+            for tk in _collect_pypy_tasks(state):
+                if tk["id"] == tid:
+                    tk["task"].cancel()
+                    killed = True
+                    _append_history(state, "kill_task", tk["module"], tk["name"])
+                    _save_state(state)
+                    win["status"] = f"🛑 Задача {tk['name']} ({tk['module']}) остановлена"
+                    break
+            if not killed:
+                win["status"] = "⚠️ Задача уже завершилась"
+            await self._panel_show("top")
+            return win["status"]
+
+        if data == "pypyui_sync_adv":
+            state = _load_state()
+            win["busy"] = True
+            win["status"] = "⏳ Проверяю подписанные объявления и Kill-Switch..."
+            await self._panel_show("top")
+            advs = await asyncio.to_thread(_fetch_repo_advisories_sync, state)
+            killed_mods = await self._enforce_killswitches(state)
+            win["busy"] = False
+            win["status"] = (
+                f"📢 Объявлений: {len(advs)}"
+                + (f" | 🚨 Kill-Switch: {', '.join(killed_mods)}" if killed_mods else "")
+            )
+            await self._panel_show("top")
+            return win["status"]
+
+        if data == "pypyui_t_guard":
+            state = _load_state()
+            order = ("untrusted", "all", "off")
+            cur = state.get("guard_mode", "untrusted")
+            nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "untrusted"
+            state["guard_mode"] = nxt
+            _save_state(state)
+            await self._panel_show("settings")
+            return f"PypyGuard: {nxt}"
+
         if data == "pypyui_tab_log":
             win["status"] = ""
             await self._panel_show("log")
@@ -6200,8 +7399,20 @@ class PypyLoader(loader.Module):
             win["status"] = f"⏳ Проверяю обновление {item['class']}..."
             await self._panel_show("mod_detail")
             try:
-                resolved = await asyncio.to_thread(_resolve_smart_url_sync, upd_url)
-                raw = await asyncio.to_thread(_download_url_sync, resolved)
+                d_mode, d_raw, d_stats = await asyncio.to_thread(
+                    _try_delta_update_sync, upd_url, item["class"], rec
+                )
+                if d_mode == "uptodate":
+                    win["status"] = "✅ Уже актуальная версия"
+                    win["busy"] = False
+                    await self._panel_show("mod_detail")
+                    return win["status"]
+                if d_mode == "delta" and d_raw:
+                    raw = d_raw
+                else:
+                    resolved = await asyncio.to_thread(_resolve_smart_url_sync, upd_url)
+                    raw = await asyncio.to_thread(_download_url_sync, resolved)
+                    d_stats = None
                 if hashlib.sha256(raw).hexdigest() == rec.get("sha256"):
                     win["status"] = "✅ Уже актуальная версия"
                 else:
@@ -6550,3 +7761,276 @@ class PypyLoader(loader.Module):
                 "<code>pypy_build.py check-wm &lt;файл&gt; --ref &lt;оригинал_или_.fp.json&gt;</code>"
             )
         await utils.answer(message, "\n".join(lines))
+
+
+    async def _enforce_killswitches(self, state: dict) -> list[str]:
+        """Применяет авторизованные Ed25519 Kill-Switch advisories к установленным модулям."""
+        killed: list[str] = []
+        modules = state.get("modules") or {}
+        loader_mod = self.lookup("LoaderMod")
+        modules_dir = pathlib.Path(loader.LOADED_MODULES_DIR)
+
+        for adv in state.get("advisories") or []:
+            if not isinstance(adv, dict) or adv.get("level") != "critical":
+                continue
+            if not (adv.get("kill_sha256") or adv.get("kill_version")):
+                continue
+            for mod_key, rec in list(modules.items()):
+                if not isinstance(rec, dict) or rec.get("killed"):
+                    continue
+                if not _advisory_matches_installed(adv, rec):
+                    continue
+                cls_name = str(rec.get("class") or mod_key)
+                if loader_mod is not None and callable(getattr(loader_mod, "unload_module", None)):
+                    with contextlib.suppress(Exception):
+                        r = loader_mod.unload_module(cls_name)
+                        if asyncio.iscoroutine(r):
+                            await r
+                pkg = rec.get("package")
+                if modules_dir.is_dir():
+                    for sp in modules_dir.glob("*.py"):
+                        try:
+                            txt = sp.read_text(encoding="utf-8")
+                        except (OSError, UnicodeDecodeError):
+                            continue
+                        if (cls_name in _CLASS_REF_RE.findall(txt) and _PACKAGE_REF_RE.findall(txt)) or (
+                            isinstance(pkg, str) and pkg in _PACKAGE_REF_RE.findall(txt)
+                        ):
+                            with contextlib.suppress(OSError):
+                                sp.unlink()
+                rec["killed"] = True
+                rec["killed_reason"] = adv.get("message") or "Kill-Switch"
+                _append_history(state, "killswitch", cls_name, str(adv.get("message") or "")[:100])
+                killed.append(cls_name)
+        if killed:
+            _save_state(state)
+        return killed
+
+    @loader.command(
+        ru_doc="[mode off|untrusted|all | allow/deny <модуль> | log | clear] | Песочница PypyGuard"
+    )
+    async def pypyguard(self, message: Message):
+        """Manage PypyGuard runtime sandbox & permission firewall"""
+        parts = utils.get_args_raw(message).strip().split()
+        state = _load_state()
+        guard, _ = _get_guard_and_metrics()
+
+        if not parts or parts[0].lower() == "status":
+            evs = state.get("guard_events") or []
+            ovs = state.get("guard_overrides") or {}
+            lines = [
+                "🛡 <b>PypyGuard — песочница и файрвол прав</b>",
+                f"• Режим: <b>{utils.escape_html(state.get('guard_mode', 'untrusted'))}</b>",
+                f"• Заблокировано попыток: <b>{len(evs)}</b>",
+            ]
+            if ovs:
+                ov_s = ", ".join(
+                    f"<code>{utils.escape_html(k)}={utils.escape_html(v)}</code>"
+                    for k, v in sorted(ovs.items())
+                )
+                lines.append(f"• Исключения: {ov_s}")
+            lines.append(
+                "\n<i>Команды:</i>\n"
+                "<code>.pypyguard mode off|untrusted|all</code>\n"
+                "<code>.pypyguard allow|deny &lt;модуль&gt;</code>\n"
+                "<code>.pypyguard log</code> / <code>.pypyguard clear</code>"
+            )
+            await utils.answer(message, "\n".join(lines))
+            return
+
+        sub = parts[0].lower()
+        if sub == "mode" and len(parts) >= 2 and parts[1].lower() in {"off", "untrusted", "all"}:
+            state["guard_mode"] = parts[1].lower()
+            _save_state(state)
+            if state["guard_mode"] != "off":
+                guard.ensure_hook()
+            await utils.answer(
+                message,
+                f"🛡 <b>Режим PypyGuard:</b> <code>{utils.escape_html(state['guard_mode'])}</code>",
+            )
+            return
+
+        if sub in {"allow", "deny"} and len(parts) >= 2:
+            mod_name = parts[1].strip()
+            state.setdefault("guard_overrides", {})[mod_name] = sub
+            _save_state(state)
+            guard.set_module_guard(mod_name, guarded=(sub == "deny"))
+            lbl = "разрешён (без песочницы)" if sub == "allow" else "в строгой песочнице"
+            await utils.answer(
+                message,
+                f"🛡 <b>Модуль <code>{utils.escape_html(mod_name)}</code>:</b> {lbl}",
+            )
+            return
+
+        if sub == "log":
+            evs = state.get("guard_events") or []
+            if not evs:
+                await utils.answer(message, "🛡 <b>Журнал PypyGuard чист</b> — нарушений не зафиксировано.")
+                return
+            lines = [f"🛡 <b>Заблокированные попытки PypyGuard ({len(evs)}):</b>"]
+            for e in reversed(evs[-12:]):
+                lines.append(
+                    f"• <code>{utils.escape_html(str(e.get('ts', ''))[5:16].replace('T', ' '))}</code> "
+                    f"<b>{utils.escape_html(e.get('module', '?'))}</b> → "
+                    f"<code>{utils.escape_html(e.get('event', '?'))}</code> "
+                    f"({utils.escape_html(e.get('detail', ''))})"
+                )
+            await utils.answer(message, "\n".join(lines))
+            return
+
+        if sub == "clear":
+            state["guard_events"] = []
+            _save_state(state)
+            await utils.answer(message, "🧹 <b>Журнал PypyGuard очищен.</b>")
+            return
+
+        await utils.answer(message, "❌ Формат: <code>.pypyguard [status|mode|allow|deny|log|clear]</code>")
+
+    @loader.command(ru_doc="[kill <task_id>] | Диспетчер задач PypyTop и анти-FloodWait радар")
+    async def pypytop(self, message: Message):
+        """Show PypyTop resource/FloodWait radar or kill a hung module task"""
+        parts = utils.get_args_raw(message).strip().split()
+        state = _load_state()
+        if len(parts) >= 2 and parts[0].lower() == "kill":
+            tid = parts[1].strip()
+            for tk in _collect_pypy_tasks(state):
+                if tk["id"] == tid or str(tk["full_id"]) == tid:
+                    tk["task"].cancel()
+                    _append_history(state, "kill_task", tk["module"], tk["name"])
+                    _save_state(state)
+                    await utils.answer(
+                        message,
+                        f"🛑 <b>Задача остановлена:</b> <code>{utils.escape_html(tk['name'])}</code> "
+                        f"(модуль <code>{utils.escape_html(tk['module'])}</code>)",
+                    )
+                    return
+            await utils.answer(message, f"❌ Задача <code>{utils.escape_html(tid)}</code> не найдена.")
+            return
+
+        snap = _collect_pypytop_snapshot(state)
+        lines = [
+            f"📊 <b>PypyTop</b> — RAM: <b>{snap['rss_mb']:.1f} МБ</b> | Диск: <b>{_human_size(snap['total_disk'])}</b>",
+        ]
+        if snap["rows"]:
+            lines.append("\n<b>Модули (анти-FloodWait радар):</b>")
+            for r in snap["rows"][:12]:
+                g = " 🛡" if r["guarded"] else ""
+                lines.append(
+                    f"• {r['flood_icon']} <code>{utils.escape_html(r['class'])}</code>{g} — "
+                    f"API: <b>{r['rpm']}/мин</b> | задач: <b>{r['tasks']}</b> | DATA: {_human_size(r['data_bytes'])}"
+                )
+        else:
+            lines.append("<i>Активных .pypy-модулей нет.</i>")
+        if snap["tasks"]:
+            lines.append("\n<b>Фоновые asyncio-задачи:</b>")
+            for tk in snap["tasks"][:10]:
+                lines.append(
+                    f"• <code>{tk['id']}</code> — <b>{utils.escape_html(tk['module'])}</b>: "
+                    f"<code>{utils.escape_html(tk['name'])}</code> "
+                    f"(убить: <code>.pypytop kill {tk['id']}</code>)"
+                )
+        await utils.answer(message, "\n".join(lines))
+
+    @loader.command(ru_doc="[sync | dismiss <id>] | Подписанные объявления и Kill-Switch от авторов")
+    async def pypyadvisory(self, message: Message):
+        """Sync and inspect Ed25519-signed author announcements and kill-switches"""
+        parts = utils.get_args_raw(message).strip().split()
+        state = _load_state()
+        if parts and parts[0].lower() == "dismiss" and len(parts) >= 2:
+            aid = parts[1].strip()
+            dis = state.setdefault("dismissed_advisories", [])
+            if aid not in dis:
+                dis.append(aid)
+                _save_state(state)
+            await utils.answer(message, f"✅ Объявление <code>{utils.escape_html(aid)}</code> скрыто.")
+            return
+
+        if parts and parts[0].lower() == "sync":
+            await utils.answer(message, "⏳ <b>Проверяю подписанные объявления и Kill-Switch...</b>")
+            advs = await asyncio.to_thread(_fetch_repo_advisories_sync, state)
+            killed = await self._enforce_killswitches(state)
+            msg = f"📢 <b>Проверено:</b> валидных объявлений: <b>{len(advs)}</b>"
+            if killed:
+                msg += (
+                    "\n🚨 <b>Отключены по Kill-Switch:</b> "
+                    + ", ".join(f"<code>{utils.escape_html(k)}</code>" for k in killed)
+                )
+            await utils.answer(message, msg)
+            return
+
+        advs = state.get("advisories") or []
+        if not advs:
+            await utils.answer(
+                message,
+                "📢 <b>Активных объявлений нет.</b>\n<i>Синхронизировать:</i> <code>.pypyadvisory sync</code>",
+            )
+            return
+        lines = [f"📢 <b>Подписанные объявления авторов ({len(advs)}):</b>"]
+        for a in advs[:10]:
+            ic = "🚨" if a.get("level") == "critical" else ("⚠️" if a.get("level") == "warn" else "ℹ️")
+            lines.append(
+                f"• {ic} <code>{utils.escape_html(a.get('id', '?'))}</code> "
+                f"<b>[{utils.escape_html(a.get('module', '*'))}]</b> — "
+                f"{utils.escape_html(a.get('message', ''))} "
+                f"(<i>{utils.escape_html(a.get('issuer_owner', '?'))}</i>)"
+            )
+        await utils.answer(message, "\n".join(lines))
+
+    @loader.command(ru_doc="[status | start | stop | port <N> | public <url|off>] | Мост Telegram Mini Apps")
+    async def pypyweb(self, message: Message):
+        """Manage built-in HTTP/JSON bridge for .pypy Telegram Mini Apps (webapp/)"""
+        parts = utils.get_args_raw(message).strip().split()
+        state = _load_state()
+        srv = _get_webapp_server()
+
+        if not parts or parts[0].lower() == "status":
+            st_lbl = f"запущен на 127.0.0.1:{srv.port}" if srv.running else "остановлен"
+            pub = state.get("webapp_public_url") or "не задан (локальный режим)"
+            apps = sorted(srv._apps)
+            lines = [
+                "🌐 <b>PypyWebApp — мост Telegram Mini Apps</b>",
+                f"• Статус: <b>{st_lbl}</b>",
+                f"• Публичный HTTPS URL: <code>{utils.escape_html(pub)}</code>",
+                f"• Зарегистрировано Mini Apps: <b>{len(apps)}</b>"
+                + (f" ({', '.join(apps)})" if apps else ""),
+                "\n<i>Команды:</i> <code>.pypyweb start</code>, <code>stop</code>, "
+                "<code>port &lt;N&gt;</code>, <code>public &lt;https_url|off&gt;</code>",
+            ]
+            await utils.answer(message, "\n".join(lines))
+            return
+
+        sub = parts[0].lower()
+        if sub == "start":
+            port = await srv.start(int(state.get("webapp_port") or 0))
+            await utils.answer(message, f"🌐 <b>PypyWebApp запущен</b> на <code>http://127.0.0.1:{port}</code>")
+            return
+        if sub == "stop":
+            await srv.stop()
+            await utils.answer(message, "🛑 <b>PypyWebApp остановлен.</b>")
+            return
+        if sub == "port" and len(parts) >= 2 and parts[1].isdigit():
+            pnum = max(0, min(65535, int(parts[1])))
+            state["webapp_port"] = pnum
+            _save_state(state)
+            await utils.answer(message, f"⚙️ <b>Порт PypyWebApp сохранён:</b> <code>{pnum}</code>")
+            return
+        if sub == "public" and len(parts) >= 2:
+            val = parts[1].strip()
+            if val.lower() == "off":
+                state["webapp_public_url"] = ""
+                _save_state(state)
+                await utils.answer(message, "🌐 <b>Публичный URL сброшен (локальный режим).</b>")
+                return
+            try:
+                safe_u = _validate_http_url(val).rstrip("/")
+            except ValueError as exc:
+                await utils.answer(message, f"❌ {utils.escape_html(str(exc))}")
+                return
+            state["webapp_public_url"] = safe_u
+            _save_state(state)
+            await utils.answer(
+                message, f"🌐 <b>Публичный URL Mini Apps сохранён:</b> <code>{utils.escape_html(safe_u)}</code>"
+            )
+            return
+
+        await utils.answer(message, "❌ Формат: <code>.pypyweb [status|start|stop|port N|public url]</code>")

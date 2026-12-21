@@ -1,5 +1,8 @@
 # meta developer: @JavaScript_XD
 # meta version: 1.0.0
+# meta brand_badge: ⚡ XD
+# meta brand_channel: https://t.me/plugin_XD
+# meta brand_tagline: Авторские .pypy-модули от @JavaScript_XD
 
 __version__ = (1, 0, 0)
 

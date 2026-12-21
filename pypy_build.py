@@ -13,6 +13,8 @@
   pypy_build.py repo <source> ...        # собрать готовый GitHub-репо (<Mod>.pypy + <Mod>.py + pypy.json + full.txt + --zip)
   pypy_build.py init [Name] ...          # создать скелет модуля (без имени — интерактивный режим)
   pypy_build.py config [show|set|unset]  # глобальный конфиг ~/.config/pypy_builder/config.json
+  pypy_build.py brand [show|set|init]    # видимый авторский бренд/бейдж (вшивается в подпись)
+  pypy_build.py advisory -k <key> ...    # подписанные объявления и Kill-Switch для pypy.json
   pypy_build.py keygen [-o keyfile]      # сгенерировать Ed25519 ключ разработчика
   pypy_build.py sign <file.pypy> ...     # подписать нативный .pypy (со сроком жизни/revoke_url)
   pypy_build.py verify <file.pypy> ...   # проверить подпись, срок жизни и список отзыва
@@ -50,7 +52,7 @@ import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.7.0"
+TOOL_VERSION = "0.8.0"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
@@ -70,6 +72,14 @@ ZW_START = "\u2060\u200b\u200d\u200c\u2060"
 ZW_END = "\u2060\u200c\u200d\u200b\u2060"
 FP_FORMAT = "heroku-pypy-fingerprint"
 FP_VERSION = 1
+BRAND_FILE_NAME = "brand.json"
+BRAND_FIELDS = ("name", "badge", "emoji_id", "tagline", "channel", "accent", "footer")
+ADVISORY_FORMAT = "heroku-pypy-advisory"
+ADVISORY_VERSION = 1
+ADVISORY_DOMAIN = "heroku-pypy-advisory-v1"
+WEBAPP_DIR_NAME = "webapp"
+WEBAPP_ENTRY_NAME = "webapp/index.html"
+DELTA_DIR_NAME = "delta"
 PYPYIGNORE_NAME = ".pypyignore"
 REQUIREMENTS_NAME = "requirements.txt"
 SIG_DOMAIN = "heroku-pypy-sig-v1"
@@ -89,6 +99,13 @@ CONFIG_KEYS = {
     "out_dir": "PYPY_OUT_DIR",
     "expires_in": "PYPY_EXPIRES_IN",
     "optimize_assets": "PYPY_OPTIMIZE_ASSETS",
+    "brand_name": "PYPY_BRAND_NAME",
+    "brand_badge": "PYPY_BRAND_BADGE",
+    "brand_emoji_id": "PYPY_BRAND_EMOJI_ID",
+    "brand_tagline": "PYPY_BRAND_TAGLINE",
+    "brand_channel": "PYPY_BRAND_CHANNEL",
+    "brand_accent": "PYPY_BRAND_ACCENT",
+    "brand_footer": "PYPY_BRAND_FOOTER",
 }
 KEY_TYPE_PRIVATE = "pypy-ed25519-private"
 
@@ -124,6 +141,10 @@ META_REVOKE_URL_RE = re.compile(
 META_BANNER_RE = re.compile(
     r"^#\s*meta\s+banner:\s*(\S+)\s*$", re.IGNORECASE
 )
+META_BRAND_RE = re.compile(
+    r"^#\s*meta\s+brand_(name|badge|emoji_id|tagline|channel|accent|footer):\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
 
 SUBCOMMANDS = {
     "build",
@@ -138,6 +159,8 @@ SUBCOMMANDS = {
     "revoke",
     "verify-revocations",
     "check-wm",
+    "brand",
+    "advisory",
 }
 
 
@@ -508,6 +531,10 @@ def _canonical_signing_payload(
     }
     if manifest.get("protected") is not None:
         signed_manifest["protected"] = manifest["protected"]
+    if manifest.get("brand") is not None:
+        signed_manifest["brand"] = manifest["brand"]
+    if manifest.get("webapp") is not None:
+        signed_manifest["webapp"] = manifest["webapp"]
     if use_v2 or signed_at is not None or expires_at is not None or revoke_url is not None:
         payload = {
             "domain": SIG_DOMAIN_V2,
@@ -2625,12 +2652,277 @@ def check_watermarks(
     }
 
 
+
+
+# --- Видимый авторский бренд (brand), Mini Apps (webapp/) и Advisory/Kill-Switch (v0.8.0) ---
+def _sanitize_brand(raw: dict | None) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, str] = {}
+    name = str(raw.get("name") or "").strip()[:64]
+    badge = str(raw.get("badge") or "").strip()[:24]
+    emoji_id = str(raw.get("emoji_id") or "").strip()
+    tagline = str(raw.get("tagline") or "").strip()[:120]
+    channel = str(raw.get("channel") or "").strip()
+    accent = str(raw.get("accent") or "").strip()
+    footer = str(raw.get("footer") or "").strip()[:120]
+
+    if name:
+        out["name"] = name
+    if badge:
+        out["badge"] = badge
+    if emoji_id and emoji_id.isdigit() and 10 <= len(emoji_id) <= 24:
+        out["emoji_id"] = emoji_id
+    if tagline:
+        out["tagline"] = tagline
+    if channel:
+        out["channel"] = _validate_http_url(channel)
+    if accent:
+        if re.fullmatch(r"#[0-9a-fA-F]{6}", accent):
+            out["accent"] = accent.upper()
+        else:
+            raise BuildError(f"Цвет бренда --brand-accent должен быть в формате #RRGGBB (получено {accent!r})")
+    if footer:
+        out["footer"] = footer
+    return out or None
+
+
+def _extract_meta_brand(meta_lines: list[str]) -> dict:
+    res: dict[str, str] = {}
+    for line in meta_lines:
+        m = META_BRAND_RE.match(line.strip())
+        if m:
+            res[m.group(1).lower()] = m.group(2).strip()
+    return res
+
+
+def _resolve_brand(
+    root: Path,
+    meta_lines: list[str],
+    *,
+    single_file: bool = False,
+    brand_file: str | None = None,
+    cli_brand: dict | None = None,
+) -> dict | None:
+    merged: dict[str, str] = {}
+
+    # 1. Глобальный конфиг / env (базовый профиль автора)
+    for field in BRAND_FIELDS:
+        val = _get_effective_setting(f"brand_{field}")
+        if isinstance(val, str) and val.strip():
+            merged[field] = val.strip()
+
+    # 2. # meta brand_* из шапки main.py
+    merged.update(_extract_meta_brand(meta_lines))
+
+    # 3. Файл brand.json (в корне модуля или через --brand-file)
+    bpath = Path(brand_file).expanduser().resolve() if brand_file else (None if single_file else root / BRAND_FILE_NAME)
+    if bpath and bpath.is_file() and not bpath.is_symlink():
+        try:
+            bdoc = json.loads(bpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise BuildError(f"Не удалось прочитать {bpath}: {exc}") from exc
+        if isinstance(bdoc, dict):
+            for field in BRAND_FIELDS:
+                v = bdoc.get(field)
+                if isinstance(v, str) and v.strip():
+                    merged[field] = v.strip()
+
+    # 4. Явные CLI-флаги --brand-*
+    if isinstance(cli_brand, dict):
+        for field in BRAND_FIELDS:
+            v = cli_brand.get(field)
+            if isinstance(v, str) and v.strip():
+                merged[field] = v.strip()
+
+    if not merged:
+        return None
+
+    # Подставляем name из # meta developer, если задан хотя бы badge/channel/tagline
+    if "name" not in merged:
+        for line in meta_lines:
+            if "meta developer:" in line.lower():
+                dev = line.split(":", 1)[1].strip()
+                if dev:
+                    merged["name"] = dev
+                    break
+    return _sanitize_brand(merged)
+
+
+def _detect_webapp(files: dict[str, bytes]) -> dict | None:
+    """Обнаруживает встроенный Telegram Mini App (webapp/index.html) в файлах модуля."""
+    web_files = sorted(
+        rel
+        for rel in files
+        if PurePosixPath(rel).parts and PurePosixPath(rel).parts[0] == WEBAPP_DIR_NAME
+    )
+    if not web_files:
+        return None
+    if WEBAPP_ENTRY_NAME not in files:
+        raise BuildError(
+            f"Найдена папка {WEBAPP_DIR_NAME}/, но отсутствует входной файл {WEBAPP_ENTRY_NAME}"
+        )
+    total_bytes = sum(len(files[f]) for f in web_files)
+    return {
+        "entry": WEBAPP_ENTRY_NAME,
+        "files_count": len(web_files),
+        "total_bytes": total_bytes,
+        "bridge": True,
+    }
+
+
+def _canonical_advisory_payload(adv: dict) -> bytes:
+    payload = {
+        "domain": ADVISORY_DOMAIN,
+        "format": adv.get("format"),
+        "version": adv.get("version"),
+        "id": adv.get("id"),
+        "module": adv.get("module"),
+        "level": adv.get("level"),
+        "message": adv.get("message"),
+        "kill_sha256": adv.get("kill_sha256"),
+        "kill_version": adv.get("kill_version"),
+        "action": adv.get("action"),
+        "created_at": adv.get("created_at"),
+        "issuer_owner": adv.get("issuer_owner"),
+        "issuer_key_id": adv.get("issuer_key_id"),
+        "issuer_public_key": adv.get("issuer_public_key"),
+    }
+    return json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def verify_advisory(
+    adv: dict,
+    *,
+    expected_pubkey_b64: str | None = None,
+    key_path: str | None = None,
+) -> dict:
+    if not isinstance(adv, dict):
+        raise BuildError("Advisory не является JSON-объектом")
+    if adv.get("format") != ADVISORY_FORMAT or adv.get("version") != ADVISORY_VERSION:
+        raise BuildError("Неизвестный формат или версия advisory")
+    level = str(adv.get("level") or "").lower()
+    if level not in {"info", "warn", "critical"}:
+        raise BuildError(f"Неверный уровень advisory: {level!r}")
+    sig_obj = adv.get("signature")
+    if not isinstance(sig_obj, dict) or sig_obj.get("alg") != "ed25519" or not isinstance(sig_obj.get("sig"), str):
+        raise BuildError("Отсутствует подпись Ed25519 у advisory")
+    pub_b64 = adv.get("issuer_public_key")
+    if not isinstance(pub_b64, str):
+        raise BuildError("Отсутствует issuer_public_key у advisory")
+    pub_bytes, canonical_pub, issuer_kid = _decode_ed25519_pubkey(pub_b64)
+    if adv.get("issuer_key_id") and adv.get("issuer_key_id") != issuer_kid:
+        raise BuildError("issuer_key_id не совпадает с issuer_public_key в advisory")
+
+    exp_pub = expected_pubkey_b64
+    if key_path:
+        exp_pub = _load_private_key(key_path)["public_key"]
+    if exp_pub:
+        _, e_pub, e_kid = _decode_ed25519_pubkey(exp_pub)
+        if canonical_pub != e_pub:
+            raise BuildError(f"Advisory подписан ключом {issuer_kid}, а ожидался {e_kid}")
+
+    sig_bytes = base64.b64decode(sig_obj["sig"].strip(), validate=True)
+    if not ed25519_verify(pub_bytes, _canonical_advisory_payload(adv), sig_bytes):
+        raise BuildError("Подпись Ed25519 у advisory НЕДЕЙСТВИТЕЛЬНА!")
+    return {
+        "id": adv.get("id"),
+        "module": adv.get("module"),
+        "level": level,
+        "message": adv.get("message"),
+        "kill_sha256": adv.get("kill_sha256"),
+        "kill_version": adv.get("kill_version"),
+        "action": adv.get("action"),
+        "created_at": adv.get("created_at"),
+        "issuer_owner": adv.get("issuer_owner"),
+        "issuer_key_id": issuer_kid,
+        "issuer_public_key": canonical_pub,
+    }
+
+
+def create_advisory(
+    *,
+    issuer_key_path: str,
+    module_name: str,
+    message: str,
+    level: str = "warn",
+    kill_sha256: str | None = None,
+    kill_version: str | None = None,
+    action: str | None = None,
+    repo_dir: str | None = None,
+    out_file: str | None = None,
+) -> dict:
+    """Создаёт Ed25519-подписанное объявление или Kill-Switch и встраивает в pypy.json."""
+    lvl = level.strip().lower()
+    if lvl not in {"info", "warn", "critical"}:
+        raise BuildError("level должен быть info, warn или critical")
+    if not module_name.strip():
+        raise BuildError("Укажи --module <ИмяМодуля> (или * для всего репозитория)")
+    if not message.strip():
+        raise BuildError("Укажи текст объявления --message")
+    act = (action or ("update" if (kill_sha256 or kill_version or lvl == "critical") else "info")).strip().lower()
+    if act not in {"info", "update", "rollback", "disable"}:
+        raise BuildError("action должен быть info, update, rollback или disable")
+
+    issuer = _load_private_key(issuer_key_path)
+    now_iso = _format_iso_utc()
+    adv_id = hashlib.sha256(
+        f"{module_name}:{now_iso}:{secrets.token_hex(6)}".encode("utf-8")
+    ).hexdigest()[:12]
+
+    adv: dict = {
+        "format": ADVISORY_FORMAT,
+        "version": ADVISORY_VERSION,
+        "id": adv_id,
+        "module": module_name.strip(),
+        "level": lvl,
+        "message": message.strip()[:300],
+        "kill_sha256": kill_sha256.strip().lower() if kill_sha256 else None,
+        "kill_version": kill_version.strip() if kill_version else None,
+        "action": act,
+        "created_at": now_iso,
+        "issuer_owner": issuer["owner"],
+        "issuer_key_id": issuer["key_id"],
+        "issuer_public_key": issuer["public_key"],
+    }
+    sig_b = ed25519_sign(issuer["seed"], _canonical_advisory_payload(adv))
+    adv["signature"] = {
+        "alg": "ed25519",
+        "sig": base64.b64encode(sig_b).decode("ascii"),
+    }
+
+    written_path: Path | None = None
+    if repo_dir:
+        rpath = Path(repo_dir).expanduser().resolve() / REPO_MANIFEST_NAME
+        if not rpath.is_file():
+            raise BuildError(f"В папке {repo_dir} нет {REPO_MANIFEST_NAME}")
+        doc = json.loads(rpath.read_text(encoding="utf-8"))
+        adv_list = doc.get("advisories")
+        if not isinstance(adv_list, list):
+            adv_list = []
+        adv_list.append(adv)
+        doc["advisories"] = adv_list[-20:]
+        rpath.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        written_path = rpath
+    elif out_file:
+        opath = Path(out_file).expanduser().resolve()
+        opath.parent.mkdir(parents=True, exist_ok=True)
+        opath.write_text(json.dumps(adv, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        written_path = opath
+
+    return {"advisory": adv, "output": written_path}
+
+
 def _make_native_manifest(
     entry: Path,
     class_name: str,
     meta_lines: list[str],
     version: object | None,
     update_url: str | None = None,
+    brand: dict | None = None,
+    webapp: dict | None = None,
 ) -> dict:
     """Манифест нативного .pypy-архива (читается PypyLoader)."""
     manifest = {
@@ -2645,6 +2937,10 @@ def _make_native_manifest(
     }
     if update_url:
         manifest["update_url"] = update_url
+    if brand:
+        manifest["brand"] = brand
+    if webapp:
+        manifest["webapp"] = webapp
     return manifest
 
 
@@ -2668,6 +2964,8 @@ def build(
     watermark: bool = False,
     wm_author: str | None = None,
     fp_out: str | None = None,
+    brand: dict | None = None,
+    brand_file: str | None = None,
 ):
     """Собирает .pypy. fmt: native (zip) или wrapper (self-extracting Python)."""
     if fmt not in {"native", "wrapper"}:
@@ -2809,6 +3107,14 @@ def build(
         )
         fp_written_path = fp_target
 
+    resolved_brand = _resolve_brand(
+        root,
+        meta_lines,
+        single_file=single_file,
+        brand_file=brand_file,
+        cli_brand=brand,
+    )
+    detected_webapp = _detect_webapp(files)
     signature_info = None
     protection_info = None
 
@@ -2827,6 +3133,8 @@ def build(
             meta_lines,
             version,
             update_url=resolved_update_url,
+            brand=resolved_brand,
+            webapp=detected_webapp,
         )
         if protect:
             files, prot_meta = _protect_module_files(
@@ -2951,6 +3259,8 @@ def build(
         "metadata": meta_lines,
         "update_url": resolved_update_url,
         "signature": signature_info,
+        "brand": resolved_brand,
+        "webapp": detected_webapp,
         "protection": protection_info,
         "watermark": watermark_info,
         "fingerprint_path": fp_written_path,
@@ -3205,6 +3515,8 @@ def inspect_archive(archive_path: str) -> dict:
     return {
         "format": fmt,
         "manifest": manifest,
+        "brand": manifest.get("brand") if isinstance(manifest.get("brand"), dict) else None,
+        "webapp": manifest.get("webapp") if isinstance(manifest.get("webapp"), dict) else None,
         "protected": manifest.get("protected") if isinstance(manifest.get("protected"), dict) else None,
         "signature": sig_result,
         "sha256": digest,
@@ -3356,6 +3668,7 @@ def init_project(
     developer: str = "@JavaScript_XD",
     update_url: str | None = None,
     create_libs: bool = False,
+    create_webapp: bool = False,
 ) -> Path:
     """Создаёт готовый скелет многофайлового модуля Heroku для сборки в .pypy."""
     class_name = name.strip()
@@ -3379,6 +3692,43 @@ def init_project(
     if create_libs:
         (target / "libs").mkdir(parents=True, exist_ok=True)
         (target / "libs" / ".gitkeep").write_text("", encoding="utf-8")
+    if create_webapp:
+        (target / WEBAPP_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (target / WEBAPP_DIR_NAME / "index.html").write_text(
+            f"""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>{class_name} Mini App</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="/pypy-bridge.js"></script>
+<style>
+  body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,sans-serif; background:#0b0f19; color:#eef2ff; padding:18px; }}
+  .card {{ background:rgba(255,255,255,.07); border:1px solid rgba(255,255,255,.14); border-radius:20px; padding:18px; backdrop-filter:blur(18px); }}
+  button {{ width:100%; padding:12px 16px; border:0; border-radius:14px; background:#7c3aed; color:#fff; font-weight:600; font-size:15px; margin-top:12px; cursor:pointer; }}
+  pre {{ background:rgba(0,0,0,.35); padding:10px; border-radius:10px; overflow:auto; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2>✨ {class_name}</h2>
+    <p>Встроенный Telegram Mini App внутри <code>.pypy</code> (мост PypyBridge).</p>
+    <button onclick="runPing()">⚡ Проверить мост Python ↔ WebApp</button>
+    <pre id="out">Готов к работе...</pre>
+  </div>
+<script>
+  if (window.Telegram && Telegram.WebApp) Telegram.WebApp.ready();
+  async function runPing() {{
+    const res = await window.PypyBridge.call("ping", {{ from: "webapp" }});
+    document.getElementById("out").textContent = JSON.stringify(res, null, 2);
+  }}
+</script>
+</body>
+</html>
+""",
+            encoding="utf-8",
+        )
     (target / "__init__.py").write_text(
         f"# Пакет модуля {class_name}\n", encoding="utf-8"
     )
@@ -3626,6 +3976,9 @@ def build_repo(
     lock_ids: list[int] | str | None = None,
     watermark: bool = False,
     wm_author: str | None = None,
+    brand: dict | None = None,
+    brand_file: str | None = None,
+    generate_delta: bool = True,
     include_sources: bool = True,
     write_readme: bool = True,
     zip_out: str | None = None,
@@ -3688,6 +4041,8 @@ def build_repo(
         lock_ids=lock_ids,
         watermark=watermark,
         wm_author=wm_author,
+        brand=brand,
+        brand_file=brand_file,
     )
     wrapper_info = None
     if not is_protected:
@@ -3757,12 +4112,47 @@ def build_repo(
                         break
 
     clean_tags = [t.strip() for t in (tags or []) if t.strip()][:8]
+    delta_info = None
+    if generate_delta and not is_protected:
+        delta_rel_base = f"{DELTA_DIR_NAME}/{mod_class}"
+        delta_dir = target_dir / DELTA_DIR_NAME / mod_class
+        if delta_dir.exists():
+            shutil.rmtree(delta_dir)
+        delta_dir.mkdir(parents=True, exist_ok=True)
+        delta_files: dict[str, dict] = {}
+        total_unpacked = 0
+        with zipfile.ZipFile(native_out) as zf:
+            for zinfo in zf.infolist():
+                if zinfo.is_dir():
+                    continue
+                fdata = zf.read(zinfo.filename)
+                dest = delta_dir.joinpath(*PurePosixPath(zinfo.filename).parts)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(fdata)
+                if zinfo.filename != NATIVE_MANIFEST_NAME:
+                    delta_files[zinfo.filename] = {
+                        "sha256": hashlib.sha256(fdata).hexdigest(),
+                        "size": len(fdata),
+                    }
+                    total_unpacked += len(fdata)
+        delta_info = {
+            "base": delta_rel_base,
+            "manifest": f"{delta_rel_base}/{NATIVE_MANIFEST_NAME}",
+            "archive_sha256": native_sha,
+            "archive_size": native_out.stat().st_size,
+            "total_unpacked": total_unpacked,
+            "files": delta_files,
+        }
+
     mod_entry: dict = {
         "native": native_out.name,
         "wrapper": wrapper_out.name if wrapper_info is not None else None,
         "protected": is_protected,
         "version": repr(native_info["version"]) if native_info["version"] is not None else None,
         "developer": dev_str,
+        "brand": native_info.get("brand"),
+        "webapp": native_info.get("webapp"),
+        "delta": delta_info,
         "description": resolved_desc,
         "commands": cmd_list,
         "tags": clean_tags,
@@ -3776,6 +4166,7 @@ def build_repo(
         mod_entry["signature_owner"] = native_info["signature"]["owner"]
 
     modules_map[mod_class] = mod_entry
+    existing_advisories = repo_doc.get("advisories") if isinstance(repo_doc.get("advisories"), list) else []
     repo_doc = {
         "format": REPO_MANIFEST_FORMAT,
         "version": REPO_MANIFEST_VERSION,
@@ -3783,6 +4174,8 @@ def build_repo(
         "default": repo_doc.get("default") or mod_class,
         "modules": modules_map,
     }
+    if existing_advisories:
+        repo_doc["advisories"] = existing_advisories
     if norm_repo_url:
         repo_doc["repo_url"] = norm_repo_url
     manifest_path.write_text(
@@ -3857,6 +4250,8 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
             "  pypy_build.py repo <source> [-o DIR] [--repo-url URL] [--zip FILE]\n"
             "  pypy_build.py init [Name] [-d DIR] [--developer @author] [-i]\n"
             "  pypy_build.py config [show | set <key> <val> | unset <key> | path]\n"
+            "  pypy_build.py brand [show | set <field> <val> | init [dir] | unset <field>]\n"
+            "  pypy_build.py advisory -k <key> --module <Name> --message <TXT> [--repo-dir DIR] [--kill-sha SHA]\n"
             "  pypy_build.py keygen [-o pypy_dev.pypykey] [--owner @author]\n"
             "  pypy_build.py sign <file.pypy> --key <key.pypykey> [--expires-in 90d] [--revoke-url URL]\n"
             "  pypy_build.py verify <file.pypy> [--pubkey B64 | --key FILE] [--revocations FILE]\n"
@@ -3953,6 +4348,14 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
         "--fp-out",
         help="Куда сохранить AST-отпечаток .fp.json (по умолчанию рядом с выходным файлом)",
     )
+    parser.add_argument("--brand-name", help="Видимое имя бренда/автора")
+    parser.add_argument("--brand-badge", help="Короткий бейдж автора (например: '⚡ XD')")
+    parser.add_argument("--brand-emoji-id", help="ID кастомного Telegram-эмодзи бренда")
+    parser.add_argument("--brand-tagline", help="Слоган автора на карточке модуля")
+    parser.add_argument("--brand-channel", help="Ссылка на канал/сайт автора (https://t.me/...)")
+    parser.add_argument("--brand-accent", help="Акцентный цвет бренда (#RRGGBB)")
+    parser.add_argument("--brand-footer", help="Видимая подпись автора в карточках")
+    parser.add_argument("--brand-file", help="Путь к JSON-файлу бренда (по умолчанию brand.json в модуле)")
     parser.add_argument(
         "--version",
         action="version",
@@ -4006,6 +4409,16 @@ def _run_build(argv: list[str]) -> int:
         watermark=args.watermark,
         wm_author=args.wm_author,
         fp_out=args.fp_out,
+        brand={
+            "name": args.brand_name,
+            "badge": args.brand_badge,
+            "emoji_id": args.brand_emoji_id,
+            "tagline": args.brand_tagline,
+            "channel": args.brand_channel,
+            "accent": args.brand_accent,
+            "footer": args.brand_footer,
+        },
+        brand_file=args.brand_file,
     )
     print(f"Модуль:   {info['class_name']}")
     print(f"Формат:   {info['format']}")
@@ -4023,6 +4436,12 @@ def _run_build(argv: list[str]) -> int:
         lk = f", lock_ids={pr['lock_count']}" if pr["lock_mode"] == "tg_id" else ""
         ob = "AST+RAM" if pr["obfuscated"] else "RAM"
         print(f"Защита:   {ob} ({pr['protected_count']} .py зашифровано{lk})")
+    if info.get("brand"):
+        br = info["brand"]
+        print(f"Бренд:    {br.get('badge') or ''} {br.get('name') or ''}".strip())
+    if info.get("webapp"):
+        wa = info["webapp"]
+        print(f"Mini App: {wa['entry']} ({wa['files_count']} файлов)")
     if info.get("watermark"):
         wm = info["watermark"]
         fp_p = info.get("fingerprint_path")
@@ -4066,6 +4485,7 @@ def _run_init(argv: list[str]) -> int:
     parser.add_argument("--developer", default=None, help="Значение для '# meta developer:'")
     parser.add_argument("--update-url", default=None, help="Значение для '# meta update_url:'")
     parser.add_argument("--libs", action="store_true", help="Создать папку libs/")
+    parser.add_argument("--webapp", action="store_true", help="Создать заготовку Telegram Mini App (webapp/index.html)")
     parser.add_argument("-i", "--interactive", action="store_true", help="Интерактивный опрос")
     args = parser.parse_args(argv)
     default_dev = _get_effective_setting("owner") or "@JavaScript_XD"
@@ -4093,6 +4513,7 @@ def _run_init(argv: list[str]) -> int:
         developer=developer,
         update_url=update_url,
         create_libs=create_libs,
+        create_webapp=args.webapp,
     )
     print(f"Создан скелет модуля {name}: {created}")
     print(f"Собрать: python3 pypy_build.py {created}")
@@ -4328,6 +4749,16 @@ def _run_inspect(argv: list[str]) -> int:
         print(f"Update:    {m['update_url']}")
     if info["has_libs"]:
         print("Библиотеки: встроенная папка libs/")
+    if info.get("brand"):
+        br = info["brand"]
+        b_lbl = f"{br.get('badge', '')} {br.get('name', '')}".strip()
+        ch_s = f" ({br['channel']})" if br.get("channel") else ""
+        print(f"Бренд:     🏷 {b_lbl}{ch_s}")
+        if br.get("tagline"):
+            print(f"Слоган:    {br['tagline']}")
+    if info.get("webapp"):
+        wa = info["webapp"]
+        print(f"Mini App:  🌐 {wa.get('entry')} ({wa.get('files_count')} файлов)")
     if info.get("protected"):
         pr = info["protected"]
         lk = f", привязка к {len(pr.get('locked_keys') or [])} ID" if pr.get("lock_mode") == "tg_id" else ""
@@ -4452,6 +4883,14 @@ def _run_repo(argv: list[str]) -> int:
     parser.add_argument("--lock-ids", help="Привязать защищённый .pypy к Telegram ID (через запятую)")
     parser.add_argument("--watermark", action="store_true", help="Вшить 3-слойную невидимую вотермарку")
     parser.add_argument("--wm-author", help="Автор для невидимой вотермарки")
+    parser.add_argument("--brand-name", help="Видимое имя бренда/автора")
+    parser.add_argument("--brand-badge", help="Короткий бейдж автора (например: '⚡ XD')")
+    parser.add_argument("--brand-channel", help="Ссылка на канал автора")
+    parser.add_argument("--brand-tagline", help="Слоган автора")
+    parser.add_argument("--brand-accent", help="Акцентный цвет (#RRGGBB)")
+    parser.add_argument("--brand-footer", help="Подпись автора")
+    parser.add_argument("--brand-file", help="Путь к brand.json")
+    parser.add_argument("--no-delta", action="store_true", help="Не генерировать папку delta/ для delta-обновлений")
     parser.add_argument("--no-sources", action="store_true", help="Не копировать папку исходников в репо")
     parser.add_argument("--no-readme", action="store_true", help="Не создавать README.md")
     parser.add_argument("--zip", dest="zip_out", help="Дополнительно упаковать репо в ZIP-архив")
@@ -4485,6 +4924,16 @@ def _run_repo(argv: list[str]) -> int:
         lock_ids=args.lock_ids,
         watermark=args.watermark,
         wm_author=args.wm_author,
+        brand={
+            "name": args.brand_name,
+            "badge": args.brand_badge,
+            "channel": args.brand_channel,
+            "tagline": args.brand_tagline,
+            "accent": args.brand_accent,
+            "footer": args.brand_footer,
+        },
+        brand_file=args.brand_file,
+        generate_delta=not args.no_delta,
         include_sources=not args.no_sources,
         write_readme=not args.no_readme,
         zip_out=args.zip_out,
@@ -4573,6 +5022,101 @@ def _run_check_wm(argv: list[str]) -> int:
     return 0 if found_any else 1
 
 
+
+
+def _run_brand(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="pypy_build.py brand",
+        description="Управление видимым авторским брендом (глобально в config.json или локально в brand.json).",
+    )
+    parser.add_argument("action", nargs="?", default="show", choices=("show", "set", "unset", "init"))
+    parser.add_argument("arg1", nargs="?", help=f"Поле ({', '.join(BRAND_FIELDS)}) или папка для init")
+    parser.add_argument("arg2", nargs="?", help="Значение для set")
+    args = parser.parse_args(argv)
+
+    if args.action == "show":
+        cfg = load_config()
+        print("Текущий глобальный бренд автора:")
+        any_set = False
+        for f in BRAND_FIELDS:
+            v = _get_effective_setting(f"brand_{f}")
+            if v:
+                any_set = True
+                print(f"  {f:10s} = {v}")
+        if not any_set:
+            print("  (не задан — используй: pypy_build.py brand set badge '⚡ XD')")
+        return 0
+
+    if args.action == "init":
+        target_dir = Path(args.arg1).expanduser().resolve() if args.arg1 else Path.cwd().resolve()
+        bfile = target_dir / BRAND_FILE_NAME
+        sample = {
+            "name": _get_effective_setting("brand_name") or _get_effective_setting("owner") or "@JavaScript_XD",
+            "badge": _get_effective_setting("brand_badge") or "⚡ XD",
+            "tagline": _get_effective_setting("brand_tagline") or "Авторские .pypy-модули для Heroku",
+            "channel": _get_effective_setting("brand_channel") or "https://t.me/plugin_XD",
+            "accent": _get_effective_setting("brand_accent") or "#7C3AED",
+            "footer": _get_effective_setting("brand_footer") or "⚡ Built by @JavaScript_XD",
+        }
+        bfile.parent.mkdir(parents=True, exist_ok=True)
+        bfile.write_text(json.dumps(sample, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"Создан файл бренда: {bfile}")
+        return 0
+
+    if not args.arg1 or args.arg1 not in BRAND_FIELDS:
+        raise BuildError(f"Укажи поле бренда: {', '.join(BRAND_FIELDS)}")
+    cfg = load_config()
+    cfg_key = f"brand_{args.arg1}"
+    if args.action == "set":
+        if args.arg2 is None:
+            raise BuildError(f"Укажи значение: pypy_build.py brand set {args.arg1} <value>")
+        _sanitize_brand({args.arg1: args.arg2})
+        cfg[cfg_key] = args.arg2.strip()
+        save_config(cfg)
+        print(f"Сохранено в бренд: {args.arg1} = {cfg[cfg_key]!r}")
+        return 0
+    cfg.pop(cfg_key, None)
+    save_config(cfg)
+    print(f"Удалено из бренда: {args.arg1}")
+    return 0
+
+
+def _run_advisory(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="pypy_build.py advisory",
+        description="Создаёт подписанное Ed25519 объявление или Kill-Switch для pypy.json.",
+    )
+    parser.add_argument("-k", "--key", required=True, help="Приватный ключ разработчика (.pypykey)")
+    parser.add_argument("--module", required=True, help="Имя класса модуля (или * для всех)")
+    parser.add_argument("--message", required=True, help="Текст предупреждения/объявления")
+    parser.add_argument("--level", default="warn", choices=("info", "warn", "critical"), help="Уровень важности")
+    parser.add_argument("--kill-sha", help="SHA-256 сломанной версии для дистанционного отключения (Kill-Switch)")
+    parser.add_argument("--kill-version", help="Версия (например '(1, 0, 0)') для Kill-Switch")
+    parser.add_argument("--action", choices=("info", "update", "rollback", "disable"), help="Рекомендуемое действие")
+    parser.add_argument("--repo-dir", help="Папка репо с pypy.json (advisory добавится туда автоматически)")
+    parser.add_argument("-o", "--out", help="Сохранить advisory в отдельный JSON-файл")
+    args = parser.parse_args(argv)
+
+    res = create_advisory(
+        issuer_key_path=args.key,
+        module_name=args.module,
+        message=args.message,
+        level=args.level,
+        kill_sha256=args.kill_sha,
+        kill_version=args.kill_version,
+        action=args.action,
+        repo_dir=args.repo_dir,
+        out_file=args.out,
+    )
+    adv = res["advisory"]
+    print(f"Advisory создан: id={adv['id']} | модуль={adv['module']} | уровень={adv['level']}")
+    if adv.get("kill_sha256") or adv.get("kill_version"):
+        print(f"Kill-Switch:     sha={adv.get('kill_sha256') or '—'} | ver={adv.get('kill_version') or '—'}")
+    if res["output"]:
+        print(f"Сохранено в:     {res['output']}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -4586,6 +5130,10 @@ def main(argv: list[str] | None = None) -> int:
                 return _run_init(rest)
             if cmd == "config":
                 return _run_config(rest)
+            if cmd == "brand":
+                return _run_brand(rest)
+            if cmd == "advisory":
+                return _run_advisory(rest)
             if cmd == "keygen":
                 return _run_keygen(rest)
             if cmd == "sign":

@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="assets/banner.png" alt="pypy_builder v0.7.0" width="100%">
+  <img src="assets/banner.png" alt="pypy_builder v0.8.0" width="100%">
 </p>
 
 <p align="center">
   <a href="https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml"><img src="https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
-  <img src="https://img.shields.io/badge/version-0.7.0-blue" alt="version 0.7.0">
-  <img src="https://img.shields.io/badge/PypyLoader-1.5.0-purple" alt="PypyLoader 1.5.0">
+  <img src="https://img.shields.io/badge/version-0.8.0-blue" alt="version 0.8.0">
+  <img src="https://img.shields.io/badge/PypyLoader-1.6.0-purple" alt="PypyLoader 1.6.0">
   <img src="https://img.shields.io/badge/Heroku-2.2.0%2B-orange" alt="Heroku 2.2.0+">
   <img src="https://img.shields.io/badge/Ed25519-RFC%208032-emerald" alt="Ed25519">
   <img src="https://img.shields.io/badge/License-MIT-green" alt="License MIT">
@@ -29,7 +29,7 @@
 > [!WARNING]
 > **Безопасность.** PypyLoader перехватывает `.lm` и `.dlm`, то есть видит каждый модуль, который вы ставите. Перед установкой прочитайте `PypyLoader.py` и устанавливайте только доверенный код.
 
-## Команды в Telegram (PypyLoader v1.5.0)
+## Команды в Telegram (PypyLoader v1.6.0)
 
 | Команда | Алиас | Что делает |
 |---|---|---|
@@ -49,6 +49,10 @@
 | `.pypynotify [on\|off\|check\|часы]` | — | Тихие уведомления об обновах в Избранное (без автоустановки, выключены по умолчанию) |
 | `.pypybuild <путь> [--install] [--optimize] [--protect] [--watermark]` | — | Собрать `.pypy` прямо из Telegram через `pypy_build.py` |
 | `.pypywm [файл\|url]` | — | Проверить `.py`/`.pypy`/`.png` на скрытые вотермарки (Zero-Width и PNG LSB) |
+| `.pypyguard [mode\|allow\|deny\|log]` | — | Песочница PypyGuard (блок `.session`, `subprocess`, записи вне `DATA_DIR`) |
+| `.pypytop [kill <id>]` | — | Диспетчер задач, анти-FloodWait радар, диск/RAM и остановка зависших задач |
+| `.pypyadvisory [sync\|dismiss]` | — | Подписанные Ed25519 объявления и Kill-Switch от авторов |
+| `.pypyweb [start\|stop\|port\|public]` | — | Мост для встроенных Telegram Mini Apps (`webapp/`) |
 | `.pypylog [N]` | — | Журнал последних 20 событий |
 | `.pypystatus` / `.pypyclean [all]` | — | Активные пакеты (с метками `✅`, `⛔revoked`, `⌛expired`, `pin`, `update`, `rollback`) и очистка |
 
@@ -104,11 +108,13 @@ my_module/
   python3 pypy_build.py config set owner @author
   python3 pypy_build.py config show
   ```
-* **Команды `pypy_build.py` (v0.7.0):**
+* **Команды `pypy_build.py` (v0.8.0):**
   ```bash
   python3 pypy_build.py <source> [-o OUT] [--format native|wrapper] [--sign-key KEY] [--protect] [--lock-ids ID1,ID2] [--watermark] [--expires-in 90d] [--revoke-url URL] [--update-url URL] [--optimize-assets] [--version-from-git]
   python3 pypy_build.py repo <source> [-o DIR] [--repo-url https://github.com/user/repo] [--tags ui,game] [--banner URL] [--zip repo.zip] [--sign-key KEY]
-  python3 pypy_build.py init [Name] [-d DIR] [--developer @author] [--libs] [-i]
+  python3 pypy_build.py init [Name] [-d DIR] [--developer @author] [--libs] [--webapp] [-i]
+  python3 pypy_build.py brand [show|set <field> <val>|init [dir]|unset <field>]
+  python3 pypy_build.py advisory -k <key> --module <Name> --message <TXT> [--repo-dir DIR] [--kill-sha SHA]
   python3 pypy_build.py config [show|set <k> <v>|unset <k>|path]
   python3 pypy_build.py keygen [-o pypy_dev.pypykey] [--owner @author]
   python3 pypy_build.py sign <file.pypy> --key <key.pypykey> [--expires-in 90d] [--revoke-url URL]
@@ -150,6 +156,16 @@ python3 pypy_build.py check-wm suspect.py --ref dist/MyMod.fp.json --key dev.pyp
 
 В Telegram можно быстро проверить файл или ссылку командой `.pypywm` (обычный `.pypyinfo` вотермарки не показывает).
 
+
+## Экосистема v0.8.0 / PypyLoader v1.6.0
+
+* **Видимый авторский бренд (`brand`):** настрой один раз (`pypy_build.py brand set badge "⚡ XD"` и `brand set channel https://t.me/plugin_XD`), либо положи `brand.json` / `# meta brand_badge:` в модуль. При подписании Ed25519 бренд защищён от подделки, показывается в `PypyHub`, `.pypyinfo`, `.pypystatus` и доступен внутри модуля как `from . import BRAND` и `self.pypy_brand_html()`.
+* **PypyGuard (песочница):** в реальном времени блокирует для непроверенных `.pypy` запуск процессов (`subprocess`/`os.system`), чтение `.session`/`.pypykey`, доступ к `client.session` и запись вне своей `DATA_DIR` (`.pypyguard`).
+* **PypyTop (диспетчер и анти-FloodWait):** вкладка **📊 Топ** в `PypyHub` и команда `.pypytop` показывают нагрузку API/мин, размер `DATA_DIR`, RAM и позволяют убить зависшую фоновую задачу в один клик.
+* **Подписанный Kill-Switch и объявления (`advisory`):** `pypy_build.py advisory -k dev.pypykey --module MyMod --level critical --kill-sha <sha> --message "..." --repo-dir repo/` — дистанционно отключает сломанную сборку у пользователей с проверкой Ed25519.
+* **Встроенные Telegram Mini Apps (`webapp/`):** создай заготовку через `pypy_build.py init MyMod --webapp`, регистрируй Python-хендлеры через `@self.pypy_webapp.handler("action")` и запускай мост `.pypyweb start`.
+* **Delta-обновления:** `pypy_build.py repo` автоматически кладёт `delta/<Mod>/` в репозиторий; `.pypyupdate` докачивает только изменившиеся файлы с сохранением проверки Ed25519.
+
 ## Лимиты безопасности
 
 | Что | Лимит |
@@ -173,8 +189,8 @@ PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 /data/data/com.termux/files/usr/bin/py
 
 ## Файлы
 
-* `pypy_build.py` (v0.7.0) — CLI SDK;
-* `PypyLoader.py` (v1.5.0) и `PypyLoader.wrapper.pypy` — модуль-установщик для Heroku;
+* `pypy_build.py` (v0.8.0) — CLI SDK;
+* `PypyLoader.py` (v1.6.0) и `PypyLoader.wrapper.pypy` — модуль-установщик для Heroku;
 * `assets/` — баннер, логотип, схема архитектуры и схема проверки безопасности;
 * `example/` и `dist/` — демо-модуль с `banner.png`, `icon.png`, `demo.png` и `CHANGELOG.md`;
 * `tests/` — офлайн и интеграционные проверки;

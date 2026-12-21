@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import html
-import json
+import json as _json
+import csv as _csv
 import logging
 import os
 import tempfile
@@ -14,8 +15,9 @@ from pathlib import Path
 
 from .. import utils
 from . import ASSETS_DIR, DATA_DIR
+from . import _pypy_assets
 
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 _log = logging.getLogger(__name__)
 
 
@@ -58,17 +60,60 @@ def t(strings, key, *, lang="ru", fallback="en", **values):
     return template.format(**values)
 
 
-def asset(name) -> Path:
-    base = Path(ASSETS_DIR).resolve()
-    rel = Path(name)
-    if rel.is_absolute() or ".." in rel.parts:
-        raise ValueError("Нужен относительный путь внутри assets/")
-    path = (base / rel).resolve()
+def _resource(base, name, kind=None) -> Path:
+    base = Path(base).resolve()
+    rel = _pypy_assets.relative(name)
+    folder = (base / rel.parent).resolve()
+    if not folder.is_relative_to(base):
+        raise ValueError("Папка вне assets/")
+    candidates = (rel.parent / child.name for child in folder.iterdir()
+                  if child.is_file() and not child.is_symlink()) if folder.is_dir() else ()
+    selected = _pypy_assets.select(rel, kind, candidates)
+    path = (base / selected).resolve()
     if not path.is_relative_to(base):
         raise ValueError("Файл вне assets/")
-    if not path.is_file():
-        raise FileNotFoundError(f"Нет файла assets/{name}")
     return path
+
+
+def asset(name) -> Path:
+    return _resource(ASSETS_DIR, name)
+
+
+def image(name) -> Path:
+    return _resource(ASSETS_DIR, name, "image")
+
+
+def font(name) -> Path:
+    return _resource(ASSETS_DIR, name, "font")
+
+
+def audio(name) -> Path:
+    return _resource(ASSETS_DIR, name, "audio")
+
+
+def animation(name) -> Path:
+    return _resource(ASSETS_DIR, name, "animation")
+
+
+def video(name) -> Path:
+    return _resource(ASSETS_DIR, name, "video")
+
+
+def sqlite(name) -> Path:
+    return _resource(ASSETS_DIR, name, "sqlite")
+
+
+def json(name):
+    return _json.loads(_resource(ASSETS_DIR, name, "json").read_text(encoding="utf-8-sig"))
+
+
+def csv(name, **options):
+    with _resource(ASSETS_DIR, name, "csv").open(encoding="utf-8-sig", newline="") as stream:
+        return list(_csv.DictReader(stream, **options))
+
+
+def text(name):
+    return _resource(ASSETS_DIR, name, "text").read_text(encoding="utf-8-sig")
 
 
 async def send_asset(message, name, caption=""):
@@ -132,7 +177,7 @@ class Storage:
 
     def _read(self):
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = _json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
         if not isinstance(data, dict):
@@ -140,7 +185,7 @@ class Storage:
         return data
 
     def _write(self, data):
-        content = json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2)
+        content = _json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = tempfile.NamedTemporaryFile("w", dir=self.path.parent, encoding="utf-8", delete=False)
         try:

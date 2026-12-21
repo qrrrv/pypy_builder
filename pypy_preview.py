@@ -57,7 +57,7 @@ def _snapshot(source, scenario):
             paths.extend(Path(directory) / f for f in files if not f.endswith((".pyc", ".pypy")))
     if scenario:
         paths.append(scenario)
-    paths.append(Path(__file__).with_name("pypy_sdk.py"))
+    paths.extend(Path(__file__).with_name(n) for n in ("pypy_sdk.py", "pypy_assets.py"))
     state = {}
     for path in paths:
         try:

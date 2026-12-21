@@ -56,7 +56,7 @@ import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.9.1"
+TOOL_VERSION = "0.9.2"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
@@ -1458,6 +1458,10 @@ def _check_sources(files: dict[str, bytes], *, single_file: bool) -> list[str]:
         sdk_path = Path(__file__).with_name("pypy_sdk.py")
         if not sdk_path.is_file():
             raise BuildError("Для импорта sdk положи pypy_sdk.py рядом с pypy_build.py.")
+        helper = sdk_path.with_name("pypy_assets.py")
+        if not helper.is_file() or "_pypy_assets.py" in files:
+            raise BuildError("Нужен pypy_assets.py рядом с билдером. Имя _pypy_assets.py зарезервировано в модуле.")
+        files["_pypy_assets.py"] = helper.read_bytes()
         files["sdk.py"] = sdk_path.read_bytes()
         try:
             compile(files["sdk.py"], "sdk.py", "exec", dont_inherit=True)
@@ -1465,6 +1469,13 @@ def _check_sources(files: dict[str, bytes], *, single_file: bool) -> list[str]:
             raise BuildError(f"pypy_sdk.py:{exc.lineno}: {exc.msg}") from exc
 
     commands = {}
+    if need_sdk and "_pypy_assets.py" in files:
+        import pypy_assets
+        resources = [PurePosixPath(n[7:]) for n in files if n.startswith("assets/")]
+        calls = {"sdk." + k: k for k in pypy_assets.TYPES}
+        calls.update({"sdk.asset": None, "sdk.send_asset": None})
+    else:
+        calls = {}
     for name, tree in trees.items():
         parent = PurePosixPath(name).parent.parts
         for node in tree.body:
@@ -1490,12 +1501,15 @@ def _check_sources(files: dict[str, bytes], *, single_file: bool) -> list[str]:
                 if target + ".py" not in files and not any(p.startswith(target + "/") for p in files):
                     errors.append(f"{name}:{node.lineno}: в архиве нет {target}.py или пакета {target}/")
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and (call := _call_name(node.func)) in {"sdk.asset", "sdk.send_asset"}:
-                idx = 0 if call == "sdk.asset" else 1
+            if isinstance(node, ast.Call) and (call := _call_name(node.func)) in calls:
+                idx = 1 if call == "sdk.send_asset" else 0
                 if len(node.args) > idx and isinstance(node.args[idx], ast.Constant):
                     path = node.args[idx].value
-                    if isinstance(path, str) and f"assets/{path}" not in files:
-                        warnings.append(f"{name}:{node.lineno}: нет assets/{path}")
+                    if isinstance(path, str):
+                        try:
+                            pypy_assets.select(path, calls[call], resources)
+                        except (FileNotFoundError, ValueError) as exc:
+                            warnings.append(f"{name}:{node.lineno}: {exc}")
             if not isinstance(node, ast.ClassDef):
                 continue
             for func in node.body:

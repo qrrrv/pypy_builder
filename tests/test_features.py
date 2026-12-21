@@ -71,6 +71,37 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn("leafdep", sys.modules)
 
 
+    def test_assets(self):
+        self.main.write_text(SOURCE + '\nfrom . import sdk\nPIC = sdk.image("img/logo")\n')
+        assets = self.src / "assets"
+        (assets / "img").mkdir(parents=True)
+        for path, data in {"img/logo.PNG": "one", "intro.ogg": "", "font.ttf": "",
+                           "data.json": "[7]", "rows.csv": "id\n2", "web.css": "x",
+                           "spin.tgs": "", "movie.mp4": "", "game.db": ""}.items():
+            (assets / path).write_text(data)
+        for protect in (False, True):
+            info = self.build(protect=protect)
+            self.assertNotIn("main.py:", str(info["warnings"]))
+            m, directory = load(info["zip_bytes"])
+            sdk = m.sdk
+            self.assertEqual(m.PIC.read_text(), "one")
+            self.assertEqual(sdk.json("data"), [7])
+            self.assertEqual(sdk.csv("rows"), [{"id": "2"}])
+            self.assertEqual(sdk.text("web"), "x")
+            for kind, stem in [("audio","intro"), ("font","font"), ("animation","spin"),
+                               ("video","movie"), ("sqlite","game")]:
+                self.assertEqual(getattr(sdk, kind)(stem), sdk.asset(stem))
+            with self.assertRaises(ValueError):
+                sdk.image("../main")
+            with self.assertRaises(FileNotFoundError):
+                sdk.image("font.ttf")
+            (directory / "assets/img/logo.jpg").write_text("two")
+            with self.assertRaises(ValueError):
+                sdk.image("img/logo")
+        (assets / "img/logo.jpg").write_text("two")
+        self.assertIn("расширение", str(self.build()["warnings"]))
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

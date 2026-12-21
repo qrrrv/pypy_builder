@@ -133,6 +133,27 @@ async def demo(msg):
                 E._download(link, 1024)
 
 
+    def test_library(self):
+        component = TMP / "BannerMaker"
+        component.mkdir()
+        (component / "__init__.py").write_text("from .style import color\n")
+        (component / "style.py").write_text(
+            'from pathlib import Path\ncolor = Path(__file__).with_name("color.txt").read_text()\n')
+        (component / "color.txt").write_text("red")
+        target = self.src / "libraries/BannerMaker.pypylib"
+        self.assertEqual(B.main(["lib", str(component), "-o", str(target)]), 0)
+        self.main.write_text(SOURCE + "\nfrom .libraries import BannerMaker\nCOLOR = BannerMaker.color\n")
+        for protect in (False, True):
+            info = self.build(protect=protect)
+            self.assertNotIn("libraries/BannerMaker.pypylib", info["files"])
+            m, directory = load(info["zip_bytes"])
+            self.assertEqual(m.COLOR, "red")
+        with zipfile.ZipFile(target, "a") as z:
+            z.writestr("../main.py", "raise RuntimeError")
+        with self.assertRaises(B.BuildError):
+            self.build()
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

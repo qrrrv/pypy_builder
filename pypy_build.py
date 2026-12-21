@@ -56,7 +56,7 @@ import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.9.3"
+TOOL_VERSION = "0.9.4"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
@@ -151,6 +151,7 @@ META_BRAND_RE = re.compile(
 )
 
 SUBCOMMANDS = {
+    "lib",
     "build",
     "doctor",
     "test",
@@ -3064,6 +3065,102 @@ def _make_native_manifest(
     return manifest
 
 
+LIB_META = "_pypy_library.json"
+
+
+def _library_path(name):
+    parts = PurePosixPath(name).parts
+    if (not parts or str(PurePosixPath(name)) != name or "\\" in name or ":" in name
+            or name.startswith("/") or any(p.startswith(".") for p in parts)
+            or PurePosixPath(name).suffix.lower() not in {
+                ".py", ".json", ".txt", ".md", ".css", ".js", ".html", ".csv", ".xml",
+                ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ttf", ".woff",
+                ".otf", ".woff2", ".mp3", ".ogg", ".mp4", ".tgs", ".webm", ".wav",
+            }):
+        raise BuildError(f"Недопустимый путь в .pypylib: {name!r}")
+
+
+def build_library(source, *, out=None, name=None):
+    import keyword
+    path = Path(source).expanduser().resolve()
+    name = name or path.stem
+    if not name.isidentifier() or keyword.iskeyword(name) or name == "__init__":
+        raise BuildError("Нужно имя библиотеки, допустимое для import")
+    output = Path(out or f"{name}.pypylib").expanduser().resolve()
+    if output.suffix != ".pypylib" or output == path:
+        raise BuildError("Укажи новый файл с расширением .pypylib")
+    if path.is_file() and path.suffix == ".py":
+        files = {"__init__.py": path.read_bytes()}
+    elif path.is_dir() and (path / "__init__.py").is_file() and not (path / "__init__.py").is_symlink():
+        files = _collect_files(path, path / "__init__.py", False, output)
+    else:
+        raise BuildError("Для lib нужен файл .py или пакет с __init__.py")
+    if LIB_META in files:
+        raise BuildError(f"{LIB_META} зарезервирован")
+    for rel, data in files.items():
+        _library_path(rel)
+        if rel.endswith(".py"):
+            compile(data, rel, "exec", dont_inherit=True)
+    files[LIB_META] = json.dumps({"format": "pypylib-1", "name": name}).encode()
+    raw = _make_zip(files)
+    _check_limits(files, raw)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(raw)
+    return output
+
+
+def _expand_libraries(files):
+    import keyword
+    seen = set()
+    for path in list(files):
+        if not path.startswith("libraries/") or not path.endswith(".pypylib"):
+            continue
+        raw = files.pop(path)
+        if len(raw) > MAX_ARCHIVE_BYTES or path.count("/") != 1:
+            raise BuildError(f"Проверь размер и расположение {path}")
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                _check_zip_limits(len(raw), archive)
+                entries = archive.infolist()
+                names = {i.filename.casefold() for i in entries}
+                if len(names) != len(entries) or len(entries) > MAX_FILES:
+                    raise BuildError(f"Дубли или слишком много файлов в {path}")
+                if archive.getinfo(LIB_META).file_size > 4096:
+                    raise BuildError(f"Слишком большой манифест {path}")
+                meta = json.loads(archive.read(LIB_META))
+                name = meta.get("name") if isinstance(meta, dict) else None
+                if (not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name)
+                        or name == "__init__" or meta.get("format") != "pypylib-1"
+                        or name.casefold() in seen or "__init__.py" not in archive.namelist()):
+                    raise BuildError(f"Некорректная или повторная библиотека {path}")
+                seen.add(name.casefold())
+                prefix = "libraries/" + name
+                if any(k.casefold().startswith(prefix.casefold() + "/")
+                       or k.casefold() in {prefix.casefold() + ".py", "libraries.py"} for k in files):
+                    raise BuildError(f"Имя {name} занято в проекте")
+                files.setdefault("libraries/__init__.py", b"")
+                for i in entries:
+                    if i.filename == LIB_META:
+                        continue
+                    _library_path(i.filename)
+                    if i.flag_bits & 1 or i.orig_filename != i.filename:
+                        raise BuildError(f"Некорректная запись {path}")
+                    files[prefix + "/" + i.filename] = archive.read(i)
+                    _check_limits(files, b"")
+        except (ValueError, KeyError, zipfile.BadZipFile, NotImplementedError) as exc:
+            raise BuildError(f"Повреждена библиотека {path}: {exc}") from exc
+
+
+def _run_lib(argv):
+    parser = argparse.ArgumentParser(prog="pypy_build.py lib")
+    parser.add_argument("source")
+    parser.add_argument("--name", help="Имя для импорта внутри модуля")
+    parser.add_argument("-o", "--out")
+    args = parser.parse_args(argv)
+    print("Готово", build_library(args.source, out=args.out, name=args.name))
+    return 0
+
+
 def build(
     source: str,
     *,
@@ -3195,6 +3292,7 @@ def build(
     files = _collect_files(root, entry_path, single_file, output_path)
     if entry_path.name not in files:
         raise BuildError(f"Входной файл {entry_path.name} не попал в архив")
+    _expand_libraries(files)
     if embed_assets:
         try:
             from pypy_embed import embed
@@ -4437,6 +4535,7 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
         ),
         epilog=(
             "Другие подкоманды:\n"
+            "  pypy_build.py lib <package|file.py> [--name NAME] [-o FILE.pypylib]\n"
             "  pypy_build.py repo <source> [-o DIR] [--repo-url URL] [--zip FILE]\n"
             "  pypy_build.py init [Name] [-d DIR] [--developer @author] [--sdk] [-i]\n"
             "  pypy_build.py doctor <source> [--strict]\n"
@@ -5351,6 +5450,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if raw_argv and raw_argv[0] in SUBCOMMANDS:
             cmd, rest = raw_argv[0], raw_argv[1:]
+            if cmd == "lib":
+                return _run_lib(rest)
             if cmd == "build":
                 return _run_build(rest)
             if cmd == "doctor":

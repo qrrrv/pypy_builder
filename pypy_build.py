@@ -56,7 +56,7 @@ import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.9.8"
+TOOL_VERSION = "0.9.9"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
@@ -119,7 +119,7 @@ IGNORE_DIRS = {
     "env",
     "node_modules",
 }
-IGNORE_SUFFIXES = {".pyc", ".pyo", ".pypy", ".pyz", ".pypykey"}
+IGNORE_SUFFIXES = {".pyc", ".pyo", ".pypy", ".pyz", ".pypykey", ".pypypack"}
 
 # Лимиты безопасности — держи в синхроне с PypyLoader.py: всё, что больше,
 # загрузчик на Heroku всё равно отклонит, лучше узнать об этом при сборке.
@@ -151,6 +151,7 @@ META_BRAND_RE = re.compile(
 )
 
 SUBCOMMANDS = {
+    "pack",
     "lib",
     "build",
     "doctor",
@@ -3124,6 +3125,75 @@ def _make_native_manifest(
     return manifest
 
 
+PACK_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ttf", ".otf", ".woff",
+    ".woff2", ".mp3", ".ogg", ".opus", ".wav", ".m4a", ".aac", ".flac", ".mp4", ".webm",
+    ".mov", ".mkv", ".tgs", ".txt", ".json", ".csv", ".md",
+}
+
+
+def build_pack(source, *, module, name, revision=1, key, out=None):
+    """Build a signed, data-only archive for one module class."""
+    if not (module.isidentifier() and name.isidentifier()) or max(len(name), len(module)) > 80:
+        raise BuildError("Нужны имя класса и имя набора до 80 символов без пробелов")
+    if type(revision) is not int or not 1 <= revision <= 999999999:
+        raise BuildError("Номер версии набора от 1 до 999999999")
+    root = Path(source).expanduser().resolve()
+    output = Path(out or f"{name}.pypypack").expanduser().resolve()
+    if not root.is_dir() or output.suffix != ".pypypack":
+        raise BuildError("Укажи папку ресурсов и выходной файл .pypypack")
+    files, seen = {}, set()
+    patterns = _load_pypyignore(root)
+    total = 0
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if path == output or any(part.startswith(".") for part in rel.parts):
+            continue
+        if _is_ignored(rel.as_posix(), path.is_dir(), patterns):
+            continue
+        if path.is_symlink() or (not path.is_dir() and not path.is_file()):
+            raise BuildError(f"Недопустимый файл набора {rel}")
+        if path.is_dir():
+            continue
+        filename = "assets/" + rel.as_posix()
+        if (path.suffix.lower() not in PACK_EXTENSIONS or "\\" in filename or ":" in filename
+                or filename.casefold() in seen or len(filename.encode()) > 512):
+            raise BuildError(f"Недопустимый ресурс или повтор имени {rel}")
+        seen.add(filename.casefold())
+        size = path.stat().st_size
+        total += size
+        if size > MAX_FILE_UNPACKED or total > MAX_TOTAL_UNPACKED or len(files) >= MAX_FILES - 1:
+            raise BuildError("Набор превышает лимит .pypy")
+        data = path.read_bytes()
+        _publication_check(filename, data, check_literals=True)
+        files[filename] = data
+    if not files:
+        raise BuildError("Папка ресурсов пуста")
+    manifest = {"format": "heroku-pypypack", "format_version": 1, "class": module,
+                "name": name, "version_repr": str(revision), "entry": None, "metadata": []}
+    signed = _sign_manifest_and_files(manifest, files, _load_private_key(key))
+    files[NATIVE_MANIFEST_NAME] = json.dumps(signed, ensure_ascii=False).encode()
+    raw = _make_zip(files)
+    _check_limits(files, raw)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(raw)
+    return output
+
+
+def _run_pack(argv):
+    parser = argparse.ArgumentParser(prog="pypy_build.py pack")
+    parser.add_argument("source")
+    parser.add_argument("--module", required=True, help="Имя класса подписанного модуля")
+    parser.add_argument("--name", required=True, help="Имя набора для sdk.pack")
+    parser.add_argument("--revision", type=int, default=1)
+    parser.add_argument("--sign-key", required=True)
+    parser.add_argument("-o", "--out")
+    args = parser.parse_args(argv)
+    print("Готово", build_pack(args.source, module=args.module, name=args.name,
+                              revision=args.revision, key=args.sign_key, out=args.out))
+    return 0
+
+
 LIB_META = "_pypy_library.json"
 
 
@@ -4626,6 +4696,7 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
         ),
         epilog=(
             "Другие подкоманды:\n"
+            "  pypy_build.py pack <assets> --module CLASS --name NAME --sign-key FILE [--revision N]\n"
             "  pypy_build.py lib <package|file.py> [--name NAME] [-o FILE.pypylib]\n"
             "  pypy_build.py repo <source> [-o DIR] [--repo-url URL] [--zip FILE]\n"
             "  pypy_build.py init [Name] [-d DIR] [--developer @author] [--sdk] [-i]\n"
@@ -5541,6 +5612,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if raw_argv and raw_argv[0] in SUBCOMMANDS:
             cmd, rest = raw_argv[0], raw_argv[1:]
+            if cmd == "pack":
+                return _run_pack(rest)
             if cmd == "lib":
                 return _run_lib(rest)
             if cmd == "build":

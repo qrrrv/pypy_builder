@@ -292,6 +292,67 @@ async def demo(msg):
         asyncio.run(run())
 
 
+    def test_packs(self):
+        import types
+        self.assertEqual(B.PACK_EXTENSIONS, PL.PACK_EXTENSIONS)
+        key = TMP / "test-pack.pypykey"
+        other = TMP / "other-pack.pypykey"
+        B.generate_keypair(out=str(key), owner="@test")
+        B.generate_keypair(out=str(other), owner="@other")
+        self.main.write_text(SOURCE + '\nfrom . import sdk\n')
+        raw = self.build(sign_key=str(key))["zip_bytes"]
+        ldr = PL.PypyLoader()
+        modules = []
+        async def run_shim(shim, msg, save_fs=True):
+            ns = {"__package__": "heroku.modules"}
+            exec(shim, ns)
+            modules.append(sys.modules[ns["FeatureTest"].__module__])
+            return True
+        core = types.SimpleNamespace(load_module=run_shim, _check_pass=mock.AsyncMock(return_value=False))
+        ldr.mods = {"LoaderMod": core}
+        self.assertTrue(asyncio.run(ldr._install_bytes(raw, base.Msg(), core)))
+        sdk = modules[-1].sdk
+        self.assertEqual(sdk.packs(), {})
+        folder = TMP / "Winter"
+        folder.mkdir()
+        (folder / "items.json").write_text('["ice"]')
+        (folder / "icon.png").write_bytes((base.BUILDER_DIR / "example/assets/icon.png").read_bytes())
+        out = TMP / "Winter.pypypack"
+        def make(rev, signer=key):
+            return B.build_pack(folder, module="FeatureTest", name="Winter", revision=rev,
+                                key=str(signer), out=out).read_bytes()
+        first = make(1)
+        asyncio.run(ldr.pypypack(base.Msg(reply=base.Msg(first), has_file=False)))
+        self.assertEqual(sdk.packs(), {"Winter": 1})
+        original = sdk.pack("Winter")
+        self.assertEqual(original.image("icon").suffix, ".png")
+        self.assertEqual(original.json("items"), ["ice"])
+        (folder / "items.json").write_text('["snow"]')
+        with self.assertRaises(PL.ArchiveRejected):
+            PL._install_pack(make(2, other))
+        new = make(2)
+        with zipfile.ZipFile(out) as z:
+            files = {path: z.read(path) for path in z.namelist()}
+        for name in ("assets/../bad.txt", "assets/bad.py", "assets/items.json"):
+            with self.assertRaises(PL.ArchiveRejected):
+                PL._install_pack(B._make_zip({**files, name: b"bad"}))
+        self.assertEqual(sdk.packs(), {"Winter": 1})
+        PL._install_pack(new)
+        self.assertEqual(sdk.pack("Winter").json("items"), ["snow"])
+        self.assertEqual(original.json("items"), ["ice"])
+        with self.assertRaises(PL.ArchiveRejected):
+            PL._install_pack(first)
+        (folder / "plugin.py").write_text("print(1)")
+        with self.assertRaises(B.BuildError):
+            make(3)
+        protected = self.build(sign_key=str(key), protect=True)["zip_bytes"]
+        self.assertFalse(asyncio.run(ldr._install_bytes(protected, base.Msg(), core)))
+        code = next(iter(ldr._pending_passports()))
+        asyncio.run(ldr.pypypass(base.Msg(args_raw="install " + code)))
+        self.assertEqual(len(modules), 2)
+        self.assertEqual(modules[-1].sdk.packs(), {"Winter": 2})
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

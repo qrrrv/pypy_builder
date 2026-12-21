@@ -17,7 +17,7 @@ from .. import utils
 from . import ASSETS_DIR, DATA_DIR
 from . import _pypy_assets
 
-VERSION = "0.9.8"
+VERSION = "0.9.9"
 _log = logging.getLogger(__name__)
 
 
@@ -176,6 +176,80 @@ def csv(name, **options):
 
 def text(name):
     return _resource(ASSETS_DIR, name, "text").read_text(encoding="utf-8-sig")
+
+
+class ResourcePack:
+    """Snapshot of an installed resource pack, separate from module assets."""
+    def __init__(self, path):
+        self.path = path
+        self.revision = int(path.name[1:])
+
+    def asset(self, name):
+        return _resource(self.path, name)
+
+    def image(self, name):
+        return _resource(self.path, name, "image")
+
+    def audio(self, name):
+        return _resource(self.path, name, "audio")
+
+    def animation(self, name):
+        return _resource(self.path, name, "animation")
+
+    def video(self, name):
+        return _resource(self.path, name, "video")
+
+    def font(self, name):
+        return _resource(self.path, name, "font")
+
+    def json(self, name):
+        return _json.loads(_resource(self.path, name, "json").read_text(encoding="utf-8-sig"))
+
+    def text(self, name):
+        return _resource(self.path, name, "text").read_text(encoding="utf-8-sig")
+
+    def csv(self, name, **options):
+        with _resource(self.path, name, "csv").open(encoding="utf-8-sig", newline="") as stream:
+            return list(_csv.DictReader(stream, **options))
+
+
+def _pack_dir():
+    import sys
+    root = getattr(sys.modules[__package__], "PACKS_DIR", None)
+    if root is None or not root.is_dir():
+        return None
+    if root.is_symlink() or root.parent.is_symlink() or not root.resolve().is_relative_to(Path(DATA_DIR).resolve()):
+        raise ValueError("Неверная папка набора")
+    return root
+
+
+def pack(name):
+    """Select the newest fully installed revision each time a command runs."""
+    if not isinstance(name, str) or not name.isidentifier():
+        raise ValueError("Некорректное имя набора")
+    root = _pack_dir()
+    if root is not None:
+        folder = root / name
+        if folder.is_dir() and not folder.is_symlink():
+            versions = [d for d in folder.iterdir() if d.is_dir() and not d.is_symlink()
+                        and len(d.name) == 10 and d.name[0] == "r" and d.name[1:].isascii()
+                        and d.name[1:].isdigit()]
+            if versions:
+                return ResourcePack(max(versions))
+    raise FileNotFoundError(f"Набор {name} не установлен. Используй .pypypack")
+
+
+def packs():
+    root = _pack_dir()
+    result = {}
+    if root:
+        for path in sorted(root.iterdir()):
+            if path.name.isidentifier():
+                try:
+                    result[path.name] = pack(path.name).revision
+                except FileNotFoundError:
+                    pass
+    return result
 
 
 async def send_asset(message, name, caption=""):

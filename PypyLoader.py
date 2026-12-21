@@ -1,13 +1,13 @@
 # meta developer: @JavaScript_XD
 # scope: heroku_min 2.2.0
 
-"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.7.8 / PypyBuilder v0.9.8).
+"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.7.9 / PypyBuilder v0.9.9).
 
 Модуль-расширение загрузчика. Перехватывает .lm и .dlm, обучая их ставить
 настоящие zip-архивы .pypy (с исходниками, ассетами и libs/) из файлов, прямых URL
 и обычных ссылок на GitHub-репозитории (https://github.com/user/repo).
 
-Возможности v1.7.8:
+Возможности v1.7.9:
   • .pypydoctor <путь> для диагностики и .pypybuild для сборки локального проекта.
   • интерактивная Rich Message панель и Витрина модулей PypyHub (.pypypanel / .pyp / .pypyhub / .pyhub):
   • постоянная папка данных loaded_modules/_pypy_data/<ClassName>/
@@ -192,7 +192,7 @@ _META_UPDATE_URL_RE = re.compile(
 )
 _URL_FIND_RE = re.compile(r"https?://[^\s<>\"']+")
 
-__version__ = (1, 7, 8)
+__version__ = (1, 7, 9)
 
 
 class ArchiveRejected(ValueError):
@@ -3305,6 +3305,103 @@ def _extract_native(
     return target
 
 
+PACK_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ttf", ".otf", ".woff",
+    ".woff2", ".mp3", ".ogg", ".opus", ".wav", ".m4a", ".aac", ".flac", ".mp4", ".webm",
+    ".mov", ".mkv", ".tgs", ".txt", ".json", ".csv", ".md",
+}
+
+
+def _pack_root(module, public_key, *, create=False):
+    if not isinstance(module, str) or not module.isidentifier() or not public_key:
+        raise ArchiveRejected("Нужен установленный подписанный модуль")
+    root = pathlib.Path(loader.LOADED_MODULES_DIR)
+    publisher = hashlib.sha256(public_key.strip().encode("ascii")).hexdigest()
+    for part in (NATIVE_DATA_ROOT_NAME, module, "_packs", publisher):
+        root = root / part
+        if root.is_symlink():
+            raise ArchiveRejected("Недопустимый путь к наборам")
+        if create:
+            root.mkdir(exist_ok=True)
+    return root
+
+
+def _pack_runtime(manifest):
+    key = manifest.get("_verified_pubkey")
+    if not key:
+        return "_pypy_pkg.PACKS_DIR = None\n"
+    publisher = hashlib.sha256(key.encode("ascii")).hexdigest()
+    return f'_pypy_pkg.PACKS_DIR = _PYPY_DATA_DIR / "_packs" / {publisher!r}\n'
+
+
+def _install_pack(raw):
+    """Validate all paths and the module publisher before writing anything."""
+    if not raw or len(raw) > MAX_ARCHIVE_BYTES:
+        raise ArchiveRejected("Проверь размер .pypypack")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        _check_limits(len(raw), archive)
+        entries = archive.infolist()
+        if (not 2 <= len(entries) <= MAX_FILES or NATIVE_MANIFEST_NAME not in archive.namelist()
+                or archive.getinfo(NATIVE_MANIFEST_NAME).file_size > MAX_MANIFEST_BYTES):
+            raise ArchiveRejected("Пустой набор или неверный манифест")
+        seen = set()
+        for item in entries:
+            filename = item.filename
+            if (item.is_dir() or item.flag_bits & 1 or item.orig_filename != filename
+                    or filename.casefold() in seen or len(filename.encode()) > 512):
+                raise ArchiveRejected("Повтор или недопустимая запись набора")
+            seen.add(filename.casefold())
+            if filename == NATIVE_MANIFEST_NAME:
+                continue
+            path = pathlib.PurePosixPath(filename)
+            if (len(path.parts) < 2 or path.parts[0] != "assets" or str(path) != filename
+                    or any(p.startswith(".") for p in path.parts) or "\\" in filename
+                    or ":" in filename or path.suffix.lower() not in PACK_EXTENSIONS):
+                raise ArchiveRejected("Набор может содержать только файлы ресурсов внутри assets/")
+        meta = json.loads(archive.read(NATIVE_MANIFEST_NAME))
+        if (not isinstance(meta, dict) or meta.get("format") != "heroku-pypypack"
+                or meta.get("format_version") != 1 or meta.get("entry") is not None):
+            raise ArchiveRejected("Нужен .pypypack версии 1")
+        module, name, revision = (meta.get(k) for k in ("class", "name", "version_repr"))
+        if (not all(isinstance(s, str) and s.isidentifier() and len(s) <= 80 for s in (module, name))
+                or not isinstance(revision, str) or not re.fullmatch(r"[1-9][0-9]{0,8}", revision)):
+            raise ArchiveRejected("Неверное имя или версия набора")
+        state = _load_state()
+        record = state["modules"].get(module) or {}
+        signature = _verify_archive_signature(raw, {"_raw": meta, "signature": meta.get("signature")}, state)
+        _enforce_signature_policy(signature, state)
+        pub = signature.get("public_key")
+        if (not pub or record.get("signature_pubkey") != pub or record.get("killed")
+                or signature.get("status") not in {"trusted", "valid_untrusted"}
+                or signature.get("future_signed_at")):
+            raise ArchiveRejected("Сначала установи модуль, подписанный тем же ключом")
+        root = _pack_root(module, pub, create=True) / name
+        if root.is_symlink():
+            raise ArchiveRejected("Недопустимый путь к набору")
+        root.mkdir(exist_ok=True)
+        version = int(revision)
+        last = max((int(p.name[1:]) for p in root.iterdir()
+                    if re.fullmatch(r"r[0-9]{9}", p.name) and p.is_dir()), default=0)
+        if version <= last:
+            raise ArchiveRejected(f"Уже установлена версия {last}. Нужна более новая версия набора.")
+        temp = pathlib.Path(tempfile.mkdtemp(dir=root, prefix=".staging-"))
+        try:
+            total = 0
+            for item in entries:
+                if item.filename == NATIVE_MANIFEST_NAME:
+                    continue
+                dest = temp.joinpath(*pathlib.PurePosixPath(item.filename).parts[1:])
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(item) as src, dest.open("xb") as dst:
+                    total += _copy_limited(src, dst, min(MAX_FILE_UNPACKED, MAX_TOTAL_UNPACKED - total),
+                                           item.filename)
+            temp.rename(root / f"r{version:09d}")
+        except BaseException:
+            shutil.rmtree(temp, ignore_errors=True)
+            raise
+        return f"{module} · {name} v{version} · файлов {len(entries) - 1}"
+
+
 def _render_protected_shim(manifest: dict, package: str, prot_meta: dict, sig_status: str = "unsigned") -> str:
     """Генерирует RAM-only shim: расшифровывает _pypy_protected.bin только в памяти через MetaPathFinder."""
     meta = "\n".join(manifest["metadata"])
@@ -3467,6 +3564,7 @@ def _render_protected_shim(manifest: dict, package: str, prot_meta: dict, sig_st
         + "        _pypy_sys.modules.pop(_k, None)\n"
         + "_pypy_pkg = _pypy_importlib.import_module(_pypy_root)\n"
         + "_pypy_pkg.DATA_DIR = _PYPY_DATA_DIR\n"
+        + _pack_runtime(manifest)
         + "_pypy_pkg.PACKAGE_DIR = _PYPY_PKG_DIR\n"
         + '_pypy_pkg.ASSETS_DIR = _PYPY_PKG_DIR / "assets"\n'
         + f"_pypy_brand = {manifest.get('brand')!r}\n"
@@ -3549,6 +3647,7 @@ def _render_shim(manifest: dict, package: str, sig_status: str = "unsigned") -> 
         + "_pypy_importlib.invalidate_caches()\n"
         + '_pypy_pkg = _pypy_importlib.import_module("heroku.{}".format(_PYPY_PACKAGE))\n'
         + "_pypy_pkg.DATA_DIR = _PYPY_DATA_DIR\n"
+        + _pack_runtime(manifest)
         + "_pypy_pkg.PACKAGE_DIR = _PYPY_PKG_DIR\n"
         + '_pypy_pkg.ASSETS_DIR = _PYPY_PKG_DIR / "assets"\n'
         + f"_pypy_brand = {manifest.get('brand')!r}\n"
@@ -4921,7 +5020,7 @@ def _panel_callback_decorator():
 
 @loader.tds
 class PypyLoader(loader.Module):
-    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.7.8)"""
+    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.7.9)"""
 
     strings = {
         "name": "PypyLoader",
@@ -5069,6 +5168,22 @@ class PypyLoader(loader.Module):
         if await check_pass(message):
             return None
         return loader_mod
+
+    @loader.command(ru_doc="Ответ на .pypypack | Установить подписанные ресурсы модуля")
+    async def pypypack(self, message: Message):
+        """Install a data-only resource pack from a reply."""
+        if not await self._require_loader_and_pass(message):
+            return
+        target = message if message.file else await message.get_reply_message()
+        if target is None or not target.media:
+            return await utils.answer(message, "Ответь командой на файл .pypypack")
+        try:
+            _check_telegram_file_size(target)
+            raw = await target.download_media(bytes)
+            report = await asyncio.to_thread(_install_pack, raw)
+        except (ValueError, KeyError, zipfile.BadZipFile, RuntimeError, OSError, RecursionError) as exc:
+            return await utils.answer(message, "❌ Набор отклонён. " + _html_escape(str(exc)[:280]))
+        await utils.answer(message, "✅ Набор установлен. " + _html_escape(report))
 
     @loader.command(ru_doc="[файл] | Установить модуль .py или нативный .pypy-архив")
     async def lm(self, message: Message):
@@ -5278,6 +5393,7 @@ class PypyLoader(loader.Module):
     async def _review_install(self, raw, manifest, sig, state, source_url, event, approved=None):
         declared, observed = await asyncio.to_thread(_permission_report, raw, manifest)
         permissions = declared | observed
+        manifest["_verified_pubkey"] = sig.get("public_key")
         sig["permissions"] = sorted(permissions)
         old = state["modules"].get(manifest["class"]) or {}
         digest = hashlib.sha256(raw).hexdigest()
@@ -5735,6 +5851,7 @@ class PypyLoader(loader.Module):
             "version_repr": prev.get("version_repr"),
             "protected": prev.get("protected"),
             "_installed_hashes": prev.get("installed_hashes"),
+            "_verified_pubkey": prev.get("signature_pubkey"),
         }
         shim = _render_shim(manifest, prev_pkg)
         if await loader_mod.load_module(shim, message, save_fs=True) is False:
@@ -7716,6 +7833,7 @@ class PypyLoader(loader.Module):
                 "version_repr": prev.get("version_repr"),
                 "protected": prev.get("protected"),
                 "_installed_hashes": prev.get("installed_hashes"),
+                "_verified_pubkey": prev.get("signature_pubkey"),
             }
             shim = _render_shim(manifest, prev_pkg)
             if not await self._panel_load_module_silent(loader_mod, shim, fallback_msg=win.get("origin_msg")):

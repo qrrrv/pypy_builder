@@ -56,7 +56,7 @@ import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.9.6"
+TOOL_VERSION = "0.9.7"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
@@ -1374,6 +1374,65 @@ def _is_ignored(rel_posix: str, is_dir: bool, patterns: list[str]) -> bool:
             if fnmatch.fnmatch(basename, pat) or fnmatch.fnmatch(rel_posix, pat):
                 return True
     return False
+
+
+def _publication_check(name, data, *, check_literals=False):
+    """Stop accidental inclusion of private files. Never show a matched value."""
+    leaf = PurePosixPath(name).name.lower()
+    if (leaf.endswith((".pypykey", ".session", ".session-journal", ".pem", ".key", ".p12", ".pfx"))
+            or leaf in {"id_rsa", "id_ed25519", "credentials.json", "secrets.json", ".env"}
+            or leaf.startswith(".env.")
+            or re.search(rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", data)
+            or (b'"pypy-ed25519-private"' in data and b'"private_seed"' in data and leaf.endswith(".json"))):
+        raise BuildError(f"Возможный приватный файл {name}. Исключи его через .pypyignore.")
+    if not check_literals:
+        return
+    sensitive = {"api_key", "api_hash", "api_token", "bot_token", "access_token",
+                 "secret_key", "private_key", "password", "private_seed"}
+
+    def check(key, value):
+        if (str(key).lower() in sensitive and isinstance(value, str) and len(value.strip()) >= 8
+                and not value.startswith(("$", "<", "YOUR_"))):
+            raise BuildError(f"В {name} найдено значение {key}. Перенеси его в настройки sdk.secrets.")
+
+    if leaf.endswith(".py"):
+        for node in ast.walk(ast.parse(data, name)):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Constant):
+                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    if isinstance(target, (ast.Name, ast.Attribute)):
+                        check(getattr(target, "id", None) or target.attr, node.value.value)
+            elif isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values):
+                    if isinstance(key, ast.Constant) and isinstance(value, ast.Constant):
+                        check(key.value, value.value)
+    elif leaf.endswith(".json") and len(data) <= 1024 * 1024:
+        def inspect(obj):
+            for key, value in obj.items():
+                check(key, value)
+            return obj
+        try:
+            json.loads(data, object_hook=inspect)
+        except (ValueError, RecursionError):
+            pass
+
+
+def _check_protected_output(target, source, mod_class):
+    if target == source or (source.is_dir() and target.is_relative_to(source)):
+        raise BuildError("Для закрытой публикации укажи папку вне исходников")
+    for path in target.rglob("*"):
+        rel = path.relative_to(target)
+        if rel.parts[0] == ".git":
+            continue
+        if path.is_symlink():
+            raise BuildError(f"Ссылка в папке публикации: {rel}")
+        if (rel.parts[0] == source.name or rel.parts[:2] == (DELTA_DIR_NAME, mod_class)
+                or rel.name in {mod_class + ".py", mod_class + ".wrapper.pypy"}
+                or path.suffix.lower() in {".zip", ".pypylib", ".pyc", ".pyo", ".bak"}
+                or (path.suffix.lower() == ".py" and len(rel.parts) > 1 and mod_class in rel.parts)):
+            raise BuildError(f"Остатки предыдущей сборки: {rel}. Выбери чистую папку для repo --protect.")
+        if path.is_file():
+            with path.open("rb") as stream:
+                _publication_check(rel.as_posix(), stream.read(65536))
 
 
 def _collect_files(
@@ -3099,6 +3158,7 @@ def build_library(source, *, out=None, name=None):
         raise BuildError(f"{LIB_META} зарезервирован")
     for rel, data in files.items():
         _library_path(rel)
+        _publication_check(rel, data, check_literals=True)
         if rel.endswith(".py"):
             compile(data, rel, "exec", dont_inherit=True)
     files[LIB_META] = json.dumps({"format": "pypylib-1", "name": name}).encode()
@@ -3303,6 +3363,10 @@ def build(
         except (ValueError, RecursionError):
             raise BuildError("permissions.json — JSON-список до 4 КБ. Допустимы " + ", ".join(sorted(known)))
     _expand_libraries(files)
+    for name, data in files.items():
+        _publication_check(name, data, check_literals=protect)
+    if protect and any(n.startswith("libs/") and n.endswith(".py") for n in files):
+        warnings.append("Внимание: вручную добавленные libs/*.py доступны открыто. Для своего кода используй .pypylib.")
     if embed_assets:
         try:
             from pypy_embed import embed
@@ -4314,6 +4378,7 @@ def build_repo(
 
     is_protected = bool(protect or _parse_lock_ids(lock_ids))
     if is_protected:
+        _check_protected_output(target_dir, source_path, mod_class)
         include_sources = False
 
     media_cache = {}
@@ -4505,8 +4570,11 @@ def build_repo(
 
     readme_path = target_dir / "README.md"
     if write_readme and not readme_path.is_file():
+        readme = _render_repo_readme(mod_class, native_info["version"], dev_str, norm_repo_url)
+        if is_protected:
+            readme = readme.split("### На стоковом Heroku")[0].rstrip() + "\n"
         readme_path.write_text(
-            _render_repo_readme(mod_class, native_info["version"], dev_str, norm_repo_url),
+            readme,
             encoding="utf-8",
         )
 
@@ -4514,10 +4582,23 @@ def build_repo(
     if zip_out:
         zip_path = Path(zip_out).expanduser().resolve()
         zip_path.parent.mkdir(parents=True, exist_ok=True)
+        selected = []
+        public = {native_out, manifest_path, index_path, readme_path, target_dir / "LICENSE"}
+        if zip_path in public or zip_path == wrapper_out:
+            raise BuildError("--zip не должен перезаписывать файлы репозитория")
+        for p in sorted(target_dir.rglob("*")):
+            rel = p.relative_to(target_dir)
+            if (not p.is_file() or p.is_symlink() or p.resolve() == zip_path or
+                    any(part.startswith(".") or part == "__pycache__" for part in rel.parts)):
+                continue
+            if is_protected and p not in public:
+                continue
+            with p.open("rb") as stream:
+                _publication_check(rel.as_posix(), stream.read(65536))
+            selected.append(p)
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-            for p in sorted(target_dir.rglob("*")):
-                if p.is_file() and "__pycache__" not in p.parts and p.resolve() != zip_path:
-                    zf.write(p, (Path(target_dir.name) / p.relative_to(target_dir)).as_posix())
+            for p in selected:
+                zf.write(p, (Path(target_dir.name) / p.relative_to(target_dir)).as_posix())
 
     return {
         "class_name": mod_class,

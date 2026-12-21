@@ -1,13 +1,13 @@
 # meta developer: @JavaScript_XD
 # scope: heroku_min 2.2.0
 
-"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.7.6 / PypyBuilder v0.9.6).
+"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.7.7 / PypyBuilder v0.9.7).
 
 Модуль-расширение загрузчика. Перехватывает .lm и .dlm, обучая их ставить
 настоящие zip-архивы .pypy (с исходниками, ассетами и libs/) из файлов, прямых URL
 и обычных ссылок на GitHub-репозитории (https://github.com/user/repo).
 
-Возможности v1.7.6:
+Возможности v1.7.7:
   • .pypydoctor <путь> для диагностики и .pypybuild для сборки локального проекта.
   • интерактивная Rich Message панель и Витрина модулей PypyHub (.pypypanel / .pyp / .pypyhub / .pyhub):
   • постоянная папка данных loaded_modules/_pypy_data/<ClassName>/
@@ -192,7 +192,7 @@ _META_UPDATE_URL_RE = re.compile(
 )
 _URL_FIND_RE = re.compile(r"https?://[^\s<>\"']+")
 
-__version__ = (1, 7, 6)
+__version__ = (1, 7, 7)
 
 
 class ArchiveRejected(ValueError):
@@ -1366,6 +1366,7 @@ def _record_installed_module(
         "webapp": manifest.get("webapp"),
         "killed": False,
         "pinned": pinned,
+        "installed_hashes": manifest.get("_installed_hashes") if manifest.get("protected") else None,
         "permissions": sig_result.get("permissions", []),
         "signature_status": sig_result.get("status", "unsigned"),
         "signature_owner": sig_result.get("owner"),
@@ -3225,6 +3226,13 @@ def _extract_native(
     entry = manifest["entry"]
     prot_meta = manifest.get("protected") if isinstance(manifest.get("protected"), dict) else None
     is_prot = prot_meta is not None
+    if is_prot:
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            _check_limits(len(raw), z)
+            manifest["_installed_hashes"] = {
+                entry.filename: hashlib.sha256(z.read(entry)).hexdigest()
+                for entry in z.infolist() if not entry.is_dir() and entry.filename != NATIVE_MANIFEST_NAME
+            }
 
     if _marker_matches(marker, digest, target, entry, is_protected=is_prot):
         return target
@@ -3336,6 +3344,14 @@ def _render_protected_shim(manifest: dict, package: str, prot_meta: dict, sig_st
         + f"_PYPY_PROT = {runtime_prot!r}\n"
         + '_PYPY_BASE = _pypy_pathlib.Path(_pypy_loader.LOADED_MODULES_DIR) / "_pypy"\n'
         + "_PYPY_PKG_DIR = _PYPY_BASE / _PYPY_PACKAGE\n"
+        + f"_PYPY_EXPECTED_FILES = {manifest.get('_installed_hashes') or {}!r}\n"
+        + "for _pypy_name, _pypy_hash in _PYPY_EXPECTED_FILES.items():\n"
+        + "    _pypy_file = _PYPY_PKG_DIR / _pypy_name\n"
+        + "    if (_pypy_file.is_symlink() or not _pypy_file.is_file()\n"
+        + "            or not _pypy_file.resolve().is_relative_to(_PYPY_PKG_DIR.resolve())\n"
+        + f"            or _pypy_file.stat().st_size > {MAX_FILE_UNPACKED}\n"
+        + "            or _pypy_hl.sha256(_pypy_file.read_bytes()).hexdigest() != _pypy_hash):\n"
+        + '        raise RuntimeError("Нарушена целостность файла " + _pypy_name)\n'
         + '_PYPY_DATA_DIR = _pypy_pathlib.Path(_pypy_loader.LOADED_MODULES_DIR) / "_pypy_data" / _PYPY_CLASS\n'
         + "_PYPY_DATA_DIR.mkdir(parents=True, exist_ok=True)\n"
         + '_PYPY_LIBS_DIR = _PYPY_PKG_DIR / "libs"\n'
@@ -4905,7 +4921,7 @@ def _panel_callback_decorator():
 
 @loader.tds
 class PypyLoader(loader.Module):
-    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.7.6)"""
+    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.7.7)"""
 
     strings = {
         "name": "PypyLoader",
@@ -5718,6 +5734,7 @@ class PypyLoader(loader.Module):
             "metadata": list(prev.get("metadata") or []),
             "version_repr": prev.get("version_repr"),
             "protected": prev.get("protected"),
+            "_installed_hashes": prev.get("installed_hashes"),
         }
         shim = _render_shim(manifest, prev_pkg)
         if await loader_mod.load_module(shim, message, save_fs=True) is False:
@@ -7697,6 +7714,8 @@ class PypyLoader(loader.Module):
                 "entry": prev_entry,
                 "metadata": list(prev.get("metadata") or []),
                 "version_repr": prev.get("version_repr"),
+                "protected": prev.get("protected"),
+                "_installed_hashes": prev.get("installed_hashes"),
             }
             shim = _render_shim(manifest, prev_pkg)
             if not await self._panel_load_module_silent(loader_mod, shim, fallback_msg=win.get("origin_msg")):

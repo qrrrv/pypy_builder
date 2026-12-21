@@ -220,6 +220,44 @@ async def demo(msg):
         asyncio.run(run())
 
 
+    def test_release_checks(self):
+        target = TMP / "first-release"
+        previous = B.build_repo(str(self.src), out_dir=str(target))
+        old = previous["native"].read_bytes()
+        with self.assertRaisesRegex(B.BuildError, "предыдущей сборки"):
+            B.build_repo(str(self.src), out_dir=str(target), protect=True)
+        self.assertEqual(previous["native"].read_bytes(), old)
+        self.assertTrue(previous["wrapper"].is_file())
+        self.main.write_text(SOURCE + '\nAPI_KEY = "dummy-private-value"\n')
+        with self.assertRaises(B.BuildError) as err:
+            self.build(protect=True)
+        self.assertNotIn("dummy-private-value", str(err.exception))
+        self.main.write_text(SOURCE)
+        private = self.src / "private.session"
+        private.write_bytes(b"dummy")
+        with self.assertRaises(B.BuildError):
+            self.build()
+        private.unlink()
+        (self.src / "asset.txt").write_text("one")
+        dest = TMP / "private-release"
+        (dest / ".git").mkdir(parents=True)
+        (dest / ".git/config").write_text("test")
+        (dest / "notes.txt").write_text("not public")
+        repo = B.build_repo(str(self.src), out_dir=str(dest), protect=True, zip_out=str(TMP / "closed.zip"))
+        with zipfile.ZipFile(repo["zip"]) as z:
+            self.assertEqual({base.Path(n).name for n in z.namelist()},
+                             {"FeatureTest.pypy", "pypy.json", "full.txt", "README.md"})
+        raw = repo["native"].read_bytes()
+        manifest = PL._parse_manifest(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        pkg = PL._package_name(manifest["class"], digest)
+        directory = PL._extract_native(raw, manifest, pkg, digest)
+        shim = PL._render_shim(manifest, pkg)
+        (directory / "asset.txt").write_text("two")
+        with self.assertRaisesRegex(RuntimeError, "целостность"):
+            exec(shim, {"__package__": "heroku.modules"})
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

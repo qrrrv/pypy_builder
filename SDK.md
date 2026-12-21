@@ -1,6 +1,25 @@
-# PypySDK и локальная разработка в PypyBuilder 0.9.9
+# PypySDK и локальная разработка в PypyBuilder 0.10.0
 
 [Выбор ресурсов по имени](FEATURES.md#v2) · [Ключи API](FEATURES.md#v5) · [SQLite и рейтинги](FEATURES.md#v8) · [Внешние наборы](FEATURES.md#v9)
+
+## Вызов компонента из Python
+
+```bash
+python3 pypy_build.py init Mix --with-component c --with-component wasm -d mix
+python3 pypy_build.py test mix --scenario mix/tests/mix.json
+```
+
+В `mix/main.py` команда `.mix` передаёт результат одной функции другой. Сигнатуры находятся в `mix/pypy.toml`. Для компонентов нужен PypyLoader 1.8.0. Для WASM также нужен Node.js.
+
+```python
+from . import sdk
+
+# Внутри async-обработчика
+value = await sdk.components.step1.add(40, 1)
+value = await sdk.components.step2.add(value, 1)
+```
+
+Короткая запись `sdk.step1` работает, когда имя свободно в SDK. Для любых имён используй `sdk.components.step1`. Псевдоним `sdk.native` обращается к тому же набору и соблюдает правила выбора платформы. Подробнее о [самостоятельных модулях, разрешениях, типах данных и библиотеках](COMPONENTS.md).
 
 ## Первые пять минут
 
@@ -135,4 +154,4 @@ async def on_unload(self):
 .pypybuild "~/Мои модули/MyBox" --install
 ```
 
-PypyLoader 1.7.9 проверяет версию локального билдера для обеих команд. Если задан `PYPY_BUILDER_PATH`, используется именно этот путь. Иначе выбирается наиболее новая копия рядом с загрузчиком, в рабочей папке или `~/pypy_builder`. Для этих команд нужна версия от 0.9.0.
+PypyLoader 1.8.0 проверяет версию локального билдера для обеих команд. Если задан `PYPY_BUILDER_PATH`, используется именно этот путь. Иначе выбирается наиболее новая копия рядом с загрузчиком, в рабочей папке или `~/pypy_builder`. Для этих команд нужна версия от 0.9.0.

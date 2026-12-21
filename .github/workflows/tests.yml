@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   offline-tests:
     runs-on: ubuntu-latest
@@ -20,6 +23,38 @@ jobs:
           HEROKU_NO_GIT: "1"
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
+          python3 tools/sync_engine.py --check
           python3 tests/test_limits.py
           python3 tests/test_dev.py
           python3 tests/test_features.py
+
+  components:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Prepare compilers on the CI runner
+        run: |
+          if ! command -v wasm-ld >/dev/null || ! command -v clang >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y clang lld
+          fi
+          rustup target add wasm32-unknown-unknown
+          npm install --prefix "$RUNNER_TEMP/asc" --no-audit --no-fund --ignore-scripts assemblyscript@0.28.8
+          echo "$RUNNER_TEMP/asc/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Build and execute all guest language templates, native and hybrid modules
+        env:
+          PYPY_TEST_LANGS: wasm,c,cpp,rust,assemblyscript
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 pypy_build.py toolchains
+          python3 tests/test_components.py
+          python3 pypy_build.py doctor example_components --strict
+          python3 pypy_build.py init RustNative --lang rust --target both -d "$RUNNER_TEMP/rust"
+          python3 pypy_build.py test "$RUNNER_TEMP/rust" --allow-native --scenario "$RUNNER_TEMP/rust/tests/demo.json"

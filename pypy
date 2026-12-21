@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+"""Project-local entry point. Run ./pypy from the extracted builder directory."""
+from pypy_build import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

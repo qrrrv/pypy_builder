@@ -17,7 +17,7 @@ from .. import utils
 from . import ASSETS_DIR, DATA_DIR
 from . import _pypy_assets
 
-VERSION = "0.9.9"
+VERSION = "0.10.0"
 _log = logging.getLogger(__name__)
 
 
@@ -576,3 +576,10 @@ storage = Storage()
 db = Database()
 cache = Cache()
 scheduler = Scheduler()
+
+if (Path(__file__).parent / "_pypy_components.json").is_file():
+    from ._pypy_runtime import components
+    native = components
+
+    def __getattr__(name):
+        return getattr(components, name)

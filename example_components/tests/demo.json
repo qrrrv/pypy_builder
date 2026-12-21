@@ -1,0 +1,7 @@
+[
+  {"send": ".arena", "expect": "Арена", "buttons": ["Победа", "Бонус"]},
+  {"tap": "Победа", "expect": "Очки 1"},
+  {"send": ".arenawin", "expect": "Очки 2"},
+  {"send": ".arenabonus", "expect": "Очки 42"},
+  {"send": ".arenasum 37 5", "expect": "42"}
+]

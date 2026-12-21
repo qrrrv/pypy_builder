@@ -1,0 +1,25 @@
+permissions = ["buttons", "storage", "components"]
+
+[module]
+name = "Arena"
+mode = "standalone"
+version = "1.0.0"
+developer = "@JavaScript_XD"
+
+[limits]
+memory_mb = 16
+timeout_ms = 5000
+
+[components.panel]
+source = "src/panel.cpp"
+exports = { menu = "->json", win = "->json", bonus = "->json", show = "i32->text" }
+
+[components.score]
+source = "src/score.c"
+exports = { total = "i32,i32->i32" }
+
+[commands]
+arena = "panel.menu"
+arenawin = "panel.win"
+arenasum = "score.total"
+arenabonus = "panel.bonus"

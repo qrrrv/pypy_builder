@@ -57,7 +57,7 @@ def _snapshot(source, scenario):
             paths.extend(Path(directory) / f for f in files if not f.endswith((".pyc", ".pypy")))
     if scenario:
         paths.append(scenario)
-    paths.extend(Path(__file__).with_name(n) for n in ("pypy_sdk.py", "pypy_assets.py"))
+    paths.extend(Path(__file__).with_name(n) for n in ("pypy_sdk.py", "pypy_assets.py", "pypy_engine.py", "pypy_components.py", "pypy_runtime.py"))
     state = {}
     for path in paths:
         try:
@@ -80,6 +80,7 @@ def preview(argv, *, build, build_error, watch):
     parser.add_argument("--reply", help="Текст сообщения, на которое отвечает команда")
     parser.add_argument("--embed-assets", action="store_true", help="Скачать и встроить медиа из HTTPS-ссылок")
     parser.add_argument("--bundle-deps", action="store_true", help="Встроить установленные pure-Python зависимости")
+    parser.add_argument("--allow-native", action="store_true", help="Выполнить доверенный машинный код локально")
     parser.add_argument("--entry")
     parser.add_argument("--class-name")
     parser.add_argument("--timeout", type=int, default=30, help="Лимит секунд на весь сценарий")
@@ -106,7 +107,7 @@ def preview(argv, *, build, build_error, watch):
                 with zipfile.ZipFile(out) as archive:
                     archive.extractall(root / "_pypy_preview")
                 plan = dict(steps=steps, module=info["class_name"], entry=info["entry"].stem,
-                            cwd=str(Path.cwd()), reply=args.reply)
+                            cwd=str(Path.cwd()), reply=args.reply, allow_native=args.allow_native)
                 (root / "plan.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
                 proc = subprocess.run(
                     [sys.executable, "-I", "-B", "-u", str(Path(__file__).resolve())],
@@ -260,6 +261,13 @@ class Screen:
         pkg.PACKAGE_DIR, pkg.ASSETS_DIR = path, path / "assets"
         pkg.DATA_DIR, pkg.WEBAPP_DIR = root / "data", path / "webapp"
         pkg.DATA_DIR.mkdir()
+        if (path / "_pypy_components.json").is_file():
+            import importlib.util as util
+            spec = util.spec_from_file_location("pypy_engine", Path(__file__).with_name("pypy_engine.py"))
+            engine = util.module_from_spec(spec)
+            spec.loader.exec_module(engine)
+            sys.modules["heroku.loader"]._pypy_wasm_v1 = engine.wasm_worker
+            pkg.PYPY_NATIVE = plan.get("allow_native", False)
         pkg.BRAND = json.loads((path / "_pypy_manifest.json").read_text(encoding="utf-8")).get("brand")
         main = importlib.import_module(pkg.__name__ + "." + plan["entry"])
         cls = getattr(main, plan["module"])

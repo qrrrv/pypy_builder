@@ -56,7 +56,7 @@ import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.9.9"
+TOOL_VERSION = "0.10.0"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
@@ -151,6 +151,7 @@ META_BRAND_RE = re.compile(
 )
 
 SUBCOMMANDS = {
+    "toolchains",
     "pack",
     "lib",
     "build",
@@ -1453,7 +1454,7 @@ def _collect_files(
             base = Path(dirpath)
             kept_dirs: list[str] = []
             for d in sorted(dirnames):
-                if d in IGNORE_DIRS or d.startswith("."):
+                if d in IGNORE_DIRS or d.startswith(".") or (d == "target" and base == root and (root / "pypy.toml").is_file()):
                     continue
                 rel_dir = (base / d).relative_to(root).as_posix()
                 if ignore_patterns and _is_ignored(rel_dir, True, ignore_patterns):
@@ -3209,7 +3210,7 @@ def _library_path(name):
         raise BuildError(f"Недопустимый путь в .pypylib: {name!r}")
 
 
-def build_library(source, *, out=None, name=None):
+def build_library(source, *, out=None, name=None, exports=None, target="wasm"):
     import keyword
     path = Path(source).expanduser().resolve()
     name = name or path.stem
@@ -3218,6 +3219,19 @@ def build_library(source, *, out=None, name=None):
     output = Path(out or f"{name}.pypylib").expanduser().resolve()
     if output.suffix != ".pypylib" or output == path:
         raise BuildError("Укажи новый файл с расширением .pypylib")
+    if path.is_file() and path.suffix.lower() in {".rs", ".c", ".cpp", ".cc", ".cxx", ".wasm", ".ts"}:
+        try:
+            from pypy_components import make_library
+            files = make_library(path, name, exports, target)
+            if len(files[LIB_META]) > 16384:
+                raise ValueError("Слишком большой заголовок .pypylib")
+            raw = _make_zip(files)
+            _check_limits(files, raw)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(raw)
+            return output
+        except (ValueError, RuntimeError, ImportError) as exc:
+            raise BuildError(f"lib: {exc}") from exc
     if path.is_file() and path.suffix == ".py":
         files = {"__init__.py": path.read_bytes()}
     elif path.is_dir() and (path / "__init__.py").is_file() and not (path / "__init__.py").is_symlink():
@@ -3285,10 +3299,33 @@ def _run_lib(argv):
     parser = argparse.ArgumentParser(prog="pypy_build.py lib")
     parser.add_argument("source")
     parser.add_argument("--name", help="Имя для импорта внутри модуля")
+    parser.add_argument("--export", action="append", default=[], help="Имя и сигнатура, например add=i32,i32->i32")
+    parser.add_argument("--target", choices=("wasm", "native", "both"), default="wasm")
     parser.add_argument("-o", "--out")
     args = parser.parse_args(argv)
-    print("Готово", build_library(args.source, out=args.out, name=args.name))
+    exports = {}
+    for item in args.export:
+        key, sep, spec = item.partition("=")
+        if not sep or key in exports:
+            raise BuildError("Нужны уникальные --export 'имя=i32->i32'")
+        exports[key] = spec
+    print("Готово", build_library(args.source, out=args.out, name=args.name, exports=exports, target=args.target))
     return 0
+
+
+def _component_project(root, entry=None):
+    if not (root / "pypy.toml").exists():
+        return None, None
+    try:
+        from pypy_components import project, synthetic_source
+        doc = project(root)
+        if doc["mode"] == "standalone":
+            if entry:
+                raise ValueError("В standalone точку входа формирует билдер")
+            return doc, synthetic_source(doc)
+        return doc, None
+    except (ImportError, ValueError, TypeError, RecursionError) as exc:
+        raise BuildError(f"pypy.toml: {exc}") from exc
 
 
 def build(
@@ -3341,6 +3378,11 @@ def build(
         raise BuildError(f"Нет такого пути: {source_path}")
 
     single_file = source_path.is_file()
+    project_doc, generated = (None, None) if single_file else _component_project(source_path, entry)
+    if project_doc and not generated:
+        entry = entry or project_doc["module"].get("entry")
+    if generated and (protect or watermark or bundle_deps or embed_assets):
+        raise BuildError("В standalone используй подпись и готовые локальные ресурсы. Флаги обработки Python доступны в hybrid.")
     if single_file:
         if source_path.suffix.lower() != ".py":
             raise BuildError("Исходный файл должен быть .py")
@@ -3352,7 +3394,7 @@ def build(
         entry_path = source_path
     else:
         root = source_path
-        entry_path = _pick_entry(root, entry)
+        entry_path = root / "main.py" if generated else _pick_entry(root, entry)
 
     entry_stem = entry_path.stem
     if not entry_stem.isidentifier() or keyword.iskeyword(entry_stem):
@@ -3361,7 +3403,7 @@ def build(
             "переименуй в main.py."
         )
 
-    source_text = _read_text(entry_path)
+    source_text = generated or _read_text(entry_path)
     try:
         tree = ast.parse(source_text, filename=str(entry_path))
     except SyntaxError as exc:
@@ -3390,7 +3432,7 @@ def build(
 
     meta_lines = _extract_meta(source_text, tree)
     warnings: list[str] = []
-    if not single_file and not bundle_deps:
+    if not single_file and not bundle_deps and not generated:
         extra_reqs, req_warnings = _read_requirements_txt(root)
         warnings.extend(req_warnings)
         if extra_reqs:
@@ -3420,6 +3462,18 @@ def build(
         )
     )
     files = _collect_files(root, entry_path, single_file, output_path)
+    if any(n in {"_pypy_components.json", "_pypy_runtime.py"} or n.startswith("_pypy_bin/") for n in files):
+        raise BuildError("Пути _pypy_components.json, _pypy_runtime.py и _pypy_bin/ зарезервированы билдером")
+    if generated:
+        from pypy_engine import component_entry
+        files["main.py"] = component_entry(selected_class, project_doc["commands"]).encode()
+    components = None
+    if project_doc or any(n.startswith("libraries/") and n.endswith(".pypylib") for n in files):
+        try:
+            from pypy_components import assemble
+            components = assemble(project_doc, root, files, bool(generated), fmt == "native")
+        except (ValueError, RuntimeError, RecursionError, ImportError, OSError, TypeError, KeyError, zipfile.BadZipFile) as exc:
+            raise BuildError(f"Компоненты: {exc}") from exc
     if entry_path.name not in files:
         raise BuildError(f"Входной файл {entry_path.name} не попал в архив")
     if "permissions.json" in files:
@@ -3630,6 +3684,8 @@ def build(
         payload_bytes = len(payload)
         result_files = sorted(files)
 
+    if components:
+        warnings = [w.split(";")[0] if w.startswith("нативный .pypy ставится") else w for w in warnings]
     if not any("meta developer:" in line.lower() for line in meta_lines):
         warnings.append("нет строки '# meta developer: ...' — в .help не будет автора")
     if version is None:
@@ -3644,6 +3700,7 @@ def build(
         "package": package,
         "files": result_files,
         "bundled": bundled,
+        "components": components,
         "metadata": meta_lines,
         "update_url": resolved_update_url,
         "signature": signature_info,
@@ -4302,7 +4359,7 @@ def _copy_clean_sources(root: Path, dest_dir: Path, skip_resolved: set[Path]) ->
         base = Path(dirpath)
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
-            if d in IGNORE_DIRS or d.startswith("."):
+            if d in IGNORE_DIRS or d.startswith(".") or (d == "target" and base == root and (root / "pypy.toml").is_file()):
                 continue
             rel_dir = (base / d).relative_to(root).as_posix()
             if ignore_patterns and _is_ignored(rel_dir, True, ignore_patterns):
@@ -4419,11 +4476,14 @@ def build_repo(
         raise BuildError(f"Нет такого пути: {source_path}")
 
     # Предварительно определяем имя класса, чтобы знать папку назначения по умолчанию
+    doc, generated = (None, None) if source_path.is_file() else _component_project(source_path, entry)
     if source_path.is_file():
         entry_p = source_path
+    elif generated:
+        entry_p = source_path / "main.py"
     else:
-        entry_p = _pick_entry(source_path, entry)
-    tree = ast.parse(_read_text(entry_p), filename=str(entry_p))
+        entry_p = _pick_entry(source_path, entry or (doc or {}).get("module", {}).get("entry"))
+    tree = ast.parse(generated or _read_text(entry_p), filename=str(entry_p))
     classes = _module_class_names(tree)
     if class_name:
         if class_name not in classes:
@@ -4476,7 +4536,7 @@ def build_repo(
         brand_file=brand_file,
     )
     wrapper_info = None
-    if not is_protected:
+    if not is_protected and not native_info["components"]:
         wrapper_info = build(
             str(source_path),
             entry=entry,
@@ -4641,7 +4701,7 @@ def build_repo(
     readme_path = target_dir / "README.md"
     if write_readme and not readme_path.is_file():
         readme = _render_repo_readme(mod_class, native_info["version"], dev_str, norm_repo_url)
-        if is_protected:
+        if not wrapper_info:
             readme = readme.split("### На стоковом Heroku")[0].rstrip() + "\n"
         readme_path.write_text(
             readme,
@@ -4699,7 +4759,8 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
             "  pypy_build.py pack <assets> --module CLASS --name NAME --sign-key FILE [--revision N]\n"
             "  pypy_build.py lib <package|file.py> [--name NAME] [-o FILE.pypylib]\n"
             "  pypy_build.py repo <source> [-o DIR] [--repo-url URL] [--zip FILE]\n"
-            "  pypy_build.py init [Name] [-d DIR] [--developer @author] [--sdk] [-i]\n"
+            "  pypy_build.py toolchains\n"
+            "  pypy_build.py init [Name] [--lang python|rust|c|cpp|assemblyscript|wasm] [-d DIR] [--developer @author] [--sdk] [-i]\n"
             "  pypy_build.py doctor <source> [--strict]\n"
             "  pypy_build.py test <source> [команды ...] [--scenario FILE] [--reply TEXT]\n"
             "  pypy_build.py dev <source> [команды ...] [--scenario FILE]  (повтор при сохранении)\n"
@@ -4924,12 +4985,21 @@ def _run_build(argv: list[str]) -> int:
             f"Размеры:  zip {len(info['zip_bytes'])} Б, "
             f"base64 {info['payload_bytes']} Б, итог {info['wrapper_bytes']} Б"
         )
+    if info.get("components"):
+        _print_components(info["components"])
     if info.get("bundled"):
         print("Встроены", ", ".join(f"{k}=={v}" for k, v in info["bundled"].items()))
     for warning in info["warnings"]:
         print(f"Предупреждение: {warning}", file=sys.stderr)
     print(f"Готово:   {info['output']}")
     return 0
+
+
+def _print_components(cfg):
+    print("Pypy ABI", cfg["abi"], "·", cfg["mode"], "·", cfg["limits"]["memory_mb"], "МиБ WASM",
+          "·", cfg["limits"]["timeout_ms"], "мс на вызов")
+    for name, spec in cfg["components"].items():
+        print(f"  {name} [{', '.join(spec['hashes'])}] " + ", ".join(spec["exports"]))
 
 
 def _run_doctor(argv: list[str]) -> int:
@@ -4949,6 +5019,8 @@ def _run_doctor(argv: list[str]) -> int:
     print("Команды", ", ".join("." + cmd for cmd in report["commands"]) or "не обнаружены")
     if "sdk.py" in info["files"]:
         print("sdk.py в комплекте")
+    if info.get("components"):
+        _print_components(info["components"])
     warnings = [w for w in info["warnings"] if not w.startswith("нативный .pypy ставится")]
     for item in warnings:
         print("⚠", item)
@@ -4967,6 +5039,11 @@ def _run_init(argv: list[str]) -> int:
     )
     parser.add_argument("--developer", default=None, help="Значение для '# meta developer:'")
     parser.add_argument("--update-url", default=None, help="Значение для '# meta update_url:'")
+    parser.add_argument("--with-component", action="append", default=[],
+                        choices=("rust", "c", "cpp", "c++", "assemblyscript", "wasm"),
+                        help="Добавить компонент к Python-проекту. Можно повторять")
+    parser.add_argument("--lang", choices=("python", "rust", "c", "cpp", "c++", "assemblyscript", "wasm"), default="python")
+    parser.add_argument("--target", choices=("wasm", "native", "both"), default="wasm")
     parser.add_argument("--libs", action="store_true", help="Создать папку libs/")
     parser.add_argument("--sdk", action="store_true", help="Добавить SDK, интерактивный счётчик и тесты")
     parser.add_argument("--webapp", action="store_true", help="Создать заготовку Telegram Mini App (webapp/index.html)")
@@ -4991,6 +5068,21 @@ def _run_init(argv: list[str]) -> int:
         libs_in = input("Создать папку libs/ для библиотек? [y/N]: ").strip().lower()
         create_libs = libs_in in {"y", "yes", "д", "да"}
 
+    if len(args.with_component) > 32:
+        raise BuildError("До 32 компонентов")
+    if args.lang != "python":
+        if args.with_component or args.webapp or args.libs or args.sdk or args.update_url:
+            raise BuildError("Для standalone доступны --lang, --target, --developer и --dir")
+        try:
+            from pypy_components import init_component
+            folder = Path(args.directory or name.lower()).expanduser().resolve()
+            created = init_component(name, folder, "cpp" if args.lang == "c++" else args.lang, developer, args.target)
+        except (ImportError, ValueError) as exc:
+            raise BuildError(str(exc)) from exc
+        print("Проект", created)
+        extra = " --allow-native" if args.target == "native" else ""
+        print(f'python3 pypy_build.py test "{created}" --scenario "{created}/tests/demo.json"{extra}')
+        return 0
     created = init_project(
         name,
         directory=args.directory,
@@ -5000,6 +5092,10 @@ def _run_init(argv: list[str]) -> int:
         create_webapp=args.webapp,
         create_sdk=args.sdk,
     )
+    if args.with_component:
+        from pypy_components import add_hybrid
+        add_hybrid(created, ["cpp" if lang == "c++" else lang for lang in args.with_component], args.target)
+        print(f'python3 pypy_build.py test "{created}" ".mix"')
     print(f"Создан скелет модуля {name}: {created}")
     print(f'Собрать: python3 pypy_build.py "{created}"')
     if args.sdk:
@@ -5434,7 +5530,7 @@ def _run_repo(argv: list[str]) -> int:
     if res["wrapper"] is not None:
         print(f"Wrapper:    {res['wrapper'].name} ({_human_size(res['wrapper'].stat().st_size)})")
     else:
-        print("Wrapper:    пропущен (--protect: исходники закрыты)")
+        print("Wrapper:    пропущен (нужен PypyLoader)")
     print(f"Манифест:   {res['manifest'].name} + {res['index'].name}")
     if res["zip"]:
         print(f"ZIP-архив:  {res['zip']} ({_human_size(res['zip'].stat().st_size)})")
@@ -5442,7 +5538,8 @@ def _run_repo(argv: list[str]) -> int:
     print("\nПосле публикации на GitHub:")
     print(f"  С PypyLoader:    .dlm {repo_u}")
     print(f"                   .pypydlm {repo_u}")
-    print(f"  Стоковый Heroku: .addrepo {repo_u}  &&  .dlm {res['class_name']}")
+    if res["wrapper"] is not None:
+        print(f"  Стоковый Heroku: .addrepo {repo_u}  &&  .dlm {res['class_name']}")
     return 0
 
 
@@ -5610,14 +5707,20 @@ def _run_advisory(argv: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
+        if raw_argv == ["--version"]:
+            print("PypyBuilder", TOOL_VERSION)
+            return 0
         if raw_argv and raw_argv[0] in SUBCOMMANDS:
             cmd, rest = raw_argv[0], raw_argv[1:]
+            if cmd == "toolchains":
+                from pypy_components import toolchains
+                return toolchains()
             if cmd == "pack":
                 return _run_pack(rest)
             if cmd == "lib":
                 return _run_lib(rest)
             if cmd == "build":
-                return _run_build(rest)
+                return _run_build(rest or ["."])
             if cmd == "doctor":
                 return _run_doctor(rest)
             if cmd in {"test", "dev"}:

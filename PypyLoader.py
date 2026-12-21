@@ -1,13 +1,13 @@
 # meta developer: @JavaScript_XD
 # scope: heroku_min 2.2.0
 
-"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.7.9 / PypyBuilder v0.9.9).
+"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.8.0 / PypyBuilder v0.10.0).
 
 Модуль-расширение загрузчика. Перехватывает .lm и .dlm, обучая их ставить
 настоящие zip-архивы .pypy (с исходниками, ассетами и libs/) из файлов, прямых URL
 и обычных ссылок на GitHub-репозитории (https://github.com/user/repo).
 
-Возможности v1.7.9:
+Возможности v1.8.0:
   • .pypydoctor <путь> для диагностики и .pypybuild для сборки локального проекта.
   • интерактивная Rich Message панель и Витрина модулей PypyHub (.pypypanel / .pyp / .pypyhub / .pyhub):
   • постоянная папка данных loaded_modules/_pypy_data/<ClassName>/
@@ -192,7 +192,7 @@ _META_UPDATE_URL_RE = re.compile(
 )
 _URL_FIND_RE = re.compile(r"https?://[^\s<>\"']+")
 
-__version__ = (1, 7, 9)
+__version__ = (1, 8, 0)
 
 
 class ArchiveRejected(ValueError):
@@ -1366,7 +1366,7 @@ def _record_installed_module(
         "webapp": manifest.get("webapp"),
         "killed": False,
         "pinned": pinned,
-        "installed_hashes": manifest.get("_installed_hashes") if manifest.get("protected") else None,
+        "installed_hashes": manifest.get("_installed_hashes"),
         "permissions": sig_result.get("permissions", []),
         "signature_status": sig_result.get("status", "unsigned"),
         "signature_owner": sig_result.get("owner"),
@@ -2195,7 +2195,343 @@ def _audit_python_source(filename: str, source: str) -> tuple[list[str], list[st
     return commands, findings
 
 
+# BEGIN PYPY ENGINE
+import threading
+
+COMPONENT_INDEX = "_pypy_components.json"
+COMPONENT_ABI = 1
+COMPONENT_CAPS = {"storage", "buttons", "assets", "secrets", "settings", "background", "components"}
+COMPONENT_TYPES = {"i32", "i64", "f32", "f64"}
+COMPONENT_BUFFERS = {"bytes", "text", "json"}
+_COMPONENT_SLOTS = threading.BoundedSemaphore(4)
+
+
+def component_name(name):
+    if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}", name)
+            or keyword.iskeyword(name) or name in {"constructor", "prototype"}):
+        raise ValueError(f"Недопустимое имя компонента, функции или команды {name!r}")
+    return name
+
+
+def component_signature(spec):
+    if not isinstance(spec, str) or spec.count("->") != 1:
+        raise ValueError("Ожидается сигнатура вида i32,i32->i32 или text->text")
+    left, result = spec.replace(" ", "").split("->")
+    args = left.split(",") if left else []
+    if (len(args) > 16 or result not in COMPONENT_TYPES | COMPONENT_BUFFERS or
+            not (set(args) <= COMPONENT_TYPES or (len(args) == 1 and left in COMPONENT_BUFFERS))):
+        raise ValueError(f"Неподдерживаемая сигнатура {spec}")
+    return args, result
+
+
+def component_platform():
+    import platform
+    cpu = platform.machine().lower()
+    cpu = {"arm64": "aarch64", "amd64": "x86_64"}.get(cpu, cpu)
+    system = "android" if hasattr(sys, "getandroidapilevel") or sys.platform == "android" else sys.platform
+    return f"{system}-{cpu}"
+
+
+def component_limits(memory, timeout):
+    if type(memory) is not int or not 2 <= memory <= 128:
+        raise ValueError("memory_mb от 2 до 128")
+    if type(timeout) is not int or not 100 <= timeout <= 10000:
+        raise ValueError("timeout_ms от 100 до 10000")
+
+
+def component_entry(name, commands):
+    """The guest entry is fully determined by validated identifiers."""
+    component_name(name)
+    if name in {"loader", "sdk", "runtime"}:
+        raise ValueError("Имя класса зарезервировано")
+    body = (
+        "from .. import loader\nfrom . import sdk\nfrom . import _pypy_runtime as runtime\n\n"
+        f"@loader.tds\nclass {name}(loader.Module):\n"
+        f"    strings = {{'name': {name!r}}}\n\n"
+        "    def __init__(self):\n        runtime.configure(self, sdk)\n\n"
+        "    async def client_ready(self, client=None, db=None):\n        runtime.start(self, sdk)\n\n"
+        "    async def on_unload(self):\n        await sdk.scheduler.close()\n"
+    )
+    if not isinstance(commands, dict) or not 1 <= len(commands) <= 64:
+        raise ValueError("Нужно от 1 до 64 команд")
+    for cmd in sorted(commands):
+        component_name(cmd)
+        if cmd.lower() != cmd or cmd in {"client_ready", "on_unload", "config", "strings", "get", "set"}:
+            raise ValueError(f"Занятое имя команды или неверный регистр {cmd}")
+        body += (f"\n    @loader.command()\n    async def {cmd}(self, message):\n"
+                 f"        return await runtime.dispatch(self, sdk, message, {cmd!r})\n")
+    return body
+
+
+def _wasm_abi(data, exports, memory):
+    """Validate function types and memory ceilings. V8 also validates the complete module."""
+    if len(data) > 8 * 1024 * 1024 or not data.startswith(b"\0asm\1\0\0\0"):
+        raise ValueError("Нужен wasm v1 до 8 МиБ")
+    pos, end = 8, len(data)
+    types, funcs, public = [], [], {}
+    memories = tables = 0
+
+    def take(n):
+        nonlocal pos
+        if n < 0 or pos + n > end:
+            raise ValueError("Повреждённая секция wasm")
+        pos += n
+        return data[pos - n:pos]
+
+    def u32():
+        value = 0
+        for shift in range(0, 35, 7):
+            b = take(1)[0]
+            value |= (b & 127) << shift
+            if b < 128 and value < 2**32:
+                return value
+        raise ValueError("Повреждённое число wasm")
+
+    def count():
+        n = u32()
+        if n > 65536:
+            raise ValueError("Слишком большая секция wasm")
+        return range(n)
+
+    def label():
+        return take(u32()).decode("utf-8")
+
+    def vec():
+        return tuple(take(len(count())))
+
+    while pos < len(data):
+        end = len(data)
+        section, size = take(1)[0], u32()
+        if size > end - pos:
+            raise ValueError("Неверная длина секции wasm")
+        end = pos + size
+        if section == 1:
+            for _ in count():
+                if take(1) != b"\x60":
+                    raise ValueError("ABI 1 поддерживает обычные функции wasm")
+                types.append((vec(), vec()))
+        elif section == 2:
+            for _ in count():
+                if (label(), label(), take(1)) != ("env", "abort", b"\0"):
+                    raise ValueError("Импорт wasm запрещён. Поддерживается только env.abort")
+                funcs.append(u32())
+        elif section == 3:
+            funcs.extend(u32() for _ in count())
+        elif section in (4, 5):
+            for _ in count():
+                is_mem = section == 5
+                if is_mem:
+                    memories += 1
+                else:
+                    tables += 1
+                    take(1)
+                flags = u32()
+                if flags not in (0, 1) or memories > 1 or tables > 1:
+                    raise ValueError("Несовместимая память или таблица wasm")
+                limit = memory * 16 if is_mem else 65536
+                initial = u32()
+                if initial > limit or (flags and u32() < initial):
+                    raise ValueError("Начальная память или таблица превышает лимит")
+        elif section == 7:
+            for _ in count():
+                name = label()
+                public[name] = (take(1)[0], u32())
+        else:
+            pos = end
+        if pos != end:
+            raise ValueError("Лишние данные в секции wasm")
+    codes = {"i32": 127, "i64": 126, "f32": 125, "f64": 124}
+    expected = {}
+    for symbol, spec in exports.items():
+        args, result = component_signature(spec)
+        if result in COMPONENT_BUFFERS or set(args) & COMPONENT_BUFFERS:
+            if public.get("memory") != (2, 0):
+                raise ValueError("Для буфера нужен export memory")
+            expected.update({"pypy_buffer": ((), (127,)), "pypy_capacity": ((), (127,))})
+        expected[symbol] = tuple(codes.get(arg, 127) for arg in args), (codes.get(result, 127),)
+    for symbol, signature in expected.items():
+        kind, idx = public.get(component_name(symbol), (-1, 0))
+        if (kind != 0 or idx >= len(funcs) or funcs[idx] >= len(types)
+                or types[funcs[idx]] != signature):
+            raise ValueError(f"Нет экспорта wasm с требуемой сигнатурой: {symbol}")
+
+
+_WASM_WORKER = r"""
+'use strict';
+const p = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const mod = new WebAssembly.Module(Buffer.from(p.code,'base64'));
+if (WebAssembly.Module.imports(mod).some(x =>
+       x.module !== 'env' || x.name !== 'abort' || x.kind !== 'function')) throw Error('import');
+if (p.check) process.exit(0);
+const e = new WebAssembly.Instance(mod, {env:{abort(){throw Error('abort')}}}).exports;
+function view(n) {
+  const offset = e.pypy_buffer() >>> 0, cap = e.pypy_capacity() >>> 0;
+  if (n < 0 || n > cap || n > 4194304 || offset+n > e.memory.buffer.byteLength)
+    throw Error('buffer');
+  return new Uint8Array(e.memory.buffer, offset, n);
+}
+const args = p.args.map((v,i)=>p.types[i] === 'i64' ? BigInt(v) : v);
+if (p.input !== null) {
+  const buf = Buffer.from(p.input,'base64');
+  view(buf.length).set(buf);
+  args.push(buf.length);
+}
+const result = e[p.symbol](...args);
+let out = p.buffer ? Buffer.from(view(result)).toString('base64') : String(result);
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def wasm_worker(data, exports, request, memory, timeout):
+    component_limits(memory, timeout)
+    _wasm_abi(data, exports, memory)
+    node = shutil.which("node")
+    if not node:
+        raise RuntimeError("Для WASM нужен Node.js 20+ в PATH")
+    payload = dict(request)
+    payload["code"] = base64.b64encode(data).decode("ascii")
+    payload["check"] = not request
+    env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "SYSTEMROOT", "LD_LIBRARY_PATH") if k in os.environ}
+    cmd = [node, f"--wasm-max-mem-pages={memory * 16}", "--wasm-max-table-size=65536",
+           "--max-old-space-size=96", "-e", _WASM_WORKER]
+    if not _COMPONENT_SLOTS.acquire(blocking=False):
+        raise RuntimeError("Все четыре слота WASM заняты")
+    try:
+        try:
+            proc = subprocess.run(cmd, input=json.dumps(payload, allow_nan=False).encode(), env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout / 1000)
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError("Превышен лимит времени WASM") from exc
+        if proc.returncode:
+            raise RuntimeError("WASM: ошибка проверки, выполнения или размера буфера")
+        return json.loads(proc.stdout) if request else None
+    finally:
+        _COMPONENT_SLOTS.release()
+
+_GUEST_HASHES = {'sdk.py': '8d5910eeffd16c90ef32e64861ec8a847edf020d867677df08f2c6bae0a10941', '_pypy_runtime.py': '34b98dfffefd1774bb241a732d0c36f5dd4fc7f8479148135d370e3b43a73f6a', '_pypy_assets.py': '02feae6d36f8f6ffbbe44cd82c58cac3bc0a6a44443206f809d2c25275172dd1'}
+loader._pypy_wasm_v1 = wasm_worker
+# END PYPY ENGINE
+
+
+def _check_components(z, manifest):
+    if COMPONENT_INDEX not in z.namelist():
+        return None
+    if z.getinfo(COMPONENT_INDEX).file_size > 131072:
+        raise ArchiveRejected("Слишком большой индекс компонентов")
+    try:
+        index = json.loads(z.read(COMPONENT_INDEX))
+        if index["abi"] != COMPONENT_ABI or index["mode"] not in ("standalone", "hybrid"):
+            raise ValueError("Ожидается Pypy ABI 1")
+        memory, timeout = index["limits"]["memory_mb"], index["limits"]["timeout_ms"]
+        component_limits(memory, timeout)
+        caps = index["permissions"]
+        if not isinstance(caps, list) or not set(caps) <= COMPONENT_CAPS:
+            raise ValueError("Неизвестные разрешения")
+        if not 1 <= len(index["components"]) <= 32:
+            raise ValueError("Нужно от 1 до 32 компонентов")
+        paths = set()
+        for name, spec in index["components"].items():
+            component_name(name)
+            exports = spec["exports"]
+            if not 1 <= len(exports) <= 64 or not spec["hashes"]:
+                raise ValueError("Нет экспортов или файлов")
+            for fn, sig in exports.items():
+                component_name(fn)
+                component_signature(sig)
+            for variant, digest in spec["hashes"].items():
+                if variant not in {"wasm", "linux-aarch64", "linux-x86_64", "android-aarch64", "android-x86_64"}:
+                    raise ValueError("Неверная платформа")
+                path = f"_pypy_bin/{name}/{variant}." + ("wasm" if variant == "wasm" else "so")
+                if z.getinfo(path).file_size > 8 * 1024 * 1024:
+                    raise ValueError("Компонент больше 8 МиБ")
+                data = z.read(path)
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError("Контрольная сумма компонента не совпала")
+                if variant == "wasm":
+                    _wasm_abi(data, exports, memory)
+                paths.add(path)
+        names = [item.filename for item in z.infolist()]
+        if len(set(n.casefold() for n in names)) != len(names):
+            raise ValueError("Повтор имени в архиве")
+        if index["mode"] == "standalone":
+            if (manifest["entry"] != "main.py" or manifest.get("protected") or manifest.get("webapp")
+                    or any(not s.lower().startswith("# meta developer:") for s in manifest["metadata"])):
+                raise ValueError("Несовместимая точка входа standalone")
+            expected = component_entry(manifest["class"], index["commands"]).encode()
+            if z.read("main.py") != expected or z.read("__init__.py") != b"":
+                raise ValueError("Изменена обёртка standalone")
+            for name, digest in _GUEST_HASHES.items():
+                if hashlib.sha256(z.read(name)).hexdigest() != digest:
+                    raise ValueError("Неверная версия SDK. Обнови PypyLoader или пересобери модуль")
+            allowed = paths | set(_GUEST_HASHES) | {
+                NATIVE_MANIFEST_NAME, COMPONENT_INDEX, "__init__.py", "main.py", "permissions.json"}
+            for name in names:
+                if name in allowed:
+                    continue
+                path = pathlib.PurePosixPath(name)
+                if (not name.startswith("assets/") or str(path) != name or ".." in path.parts
+                        or "\\" in name or path.suffix.lower() in {".py", ".so", ".pyc", ".pyd"}):
+                    raise ValueError(f"Недопустимый файл standalone: {name}")
+            for key in ("commands", "tasks", "secrets", "settings"):
+                if not isinstance(index[key], dict) or len(index[key]) > 64:
+                    raise ValueError(f"Проверь {key}")
+            for task in index["tasks"].values():
+                if ("background" not in caps or type(task["seconds"]) is not int
+                        or not 1 <= task["seconds"] <= 86400):
+                    raise ValueError("Неверное расписание")
+            for key in ("secrets", "settings"):
+                for name, value in index[key].items():
+                    component_name(name)
+                    if key not in caps or not isinstance(value, str) or len(value) > 200:
+                        raise ValueError("Неверная настройка")
+            for ref in [*index["commands"].values(), *(job["call"] for job in index["tasks"].values())]:
+                name, _, fn = ref.partition(".")
+                if fn not in index["components"][name]["exports"]:
+                    raise ValueError("Неизвестная функция команды")
+        manifest["_components"] = index
+        return index
+    except (ValueError, KeyError, TypeError, RecursionError, AttributeError) as exc:
+        raise ArchiveRejected(f"Ошибка проверки компонентов: {exc}") from exc
+
+
+def _component_policy(manifest, sig):
+    index = manifest.get("_components")
+    if not index:
+        return
+    host = component_platform()
+    enabled = (sig["status"] == "trusted" and os.environ.get("PYPY_NATIVE") == "1"
+               and not _get_guard_and_metrics()[0].should_guard(manifest.get("class", ""), "trusted"))
+    for name, spec in index["components"].items():
+        if enabled and host in spec["hashes"]:
+            continue
+        if "wasm" not in spec["hashes"]:
+            raise ArchiveRejected(f"{name}: нужен вариант {host}, доверенная подпись и PYPY_NATIVE=1")
+        if not shutil.which("node"):
+            raise ArchiveRejected("Для компонентов WASM нужен Node.js 20+ в PATH")
+
+
+def _component_trust(pub, class_name):
+    if not pub or _get_guard_and_metrics()[0].should_guard(class_name, "trusted"):
+        return False
+    state = _load_state()
+    _, canonical, kid = _decode_ed25519_pubkey(pub)
+    trusted = state.get("trusted_keys", {}).get(kid) or {}
+    return trusted.get("public_key") == canonical and _lookup_revoked(state, kid, canonical) is None
+
+
+loader._pypy_component_trust = _component_trust
+
+
+def _component_flags(manifest, status):
+    pub = manifest.get("_verified_pubkey") if status == "trusted" else None
+    return (f"_pypy_pkg.PYPY_COMPONENT_KEY = {pub!r}\n"
+            f"_pypy_pkg.PYPY_COMPONENT_CLASS = {manifest['class']!r}\n")
+
+
 _PERMISSION_NAMES = {
+    "wasm": "WASM (Node.js)", "native_code": "машинный код без изоляции",
+    "hybrid": "пользовательский Python", "buttons": "кнопки", "assets": "ресурсы",
+    "background": "фоновые задачи", "components": "вызовы компонентов", "settings": "настройки",
     "profiles": "профили Telegram", "messages": "чтение сообщений",
     "storage": "хранение данных", "network": "сеть", "media": "загрузка медиа",
     "secrets": "настройки API", "system": "системные операции",
@@ -2212,6 +2548,16 @@ def _permission_report(raw, manifest):
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
             _check_limits(len(raw), z)
+            index = _check_components(z, manifest)
+            if index:
+                declared.update(index["permissions"])
+                if index["mode"] == "hybrid":
+                    observed.add("hybrid")
+                for spec in index["components"].values():
+                    if "wasm" in spec["hashes"]:
+                        observed.add("wasm")
+                    if set(spec["hashes"]) - {"wasm"}:
+                        observed.add("native_code")
             if "permissions.json" in z.namelist():
                 if z.getinfo("permissions.json").file_size > 4096 or z.namelist().count("permissions.json") != 1:
                     raise ValueError
@@ -2223,6 +2569,8 @@ def _permission_report(raw, manifest):
             budget = 4 * 1024 * 1024
             for entry in z.infolist():
                 if not entry.filename.endswith(".py"):
+                    continue
+                if index and index["mode"] == "standalone":
                     continue
                 if entry.file_size > min(budget, 512 * 1024):
                     observed.add("opaque")
@@ -2275,6 +2623,12 @@ def _passport_text(manifest, sig, declared, observed, previous=None):
     lines = [f"Паспорт {manifest['class']} · {str(manifest.get('version_repr') or '')[:60]}",
              f"Автор {str(owner).strip()[:80]} · подпись {sig.get('status', 'unsigned')}",
              "Заявлено — " + labels(declared), "Видно при проверке — " + labels(observed)]
+    if manifest.get("_components"):
+        cfg = manifest["_components"]
+        lines.append(f"Pypy ABI 1 · {cfg['mode']} · {len(cfg['components'])} комп.")
+        lines.append(f"Лимиты WASM — {cfg['limits']['memory_mb']} МиБ, {cfg['limits']['timeout_ms']} мс")
+        if "native_code" in observed:
+            lines.append("Native выполняется только для доверенного ключа при PYPY_NATIVE=1")
     if previous:
         lines.append("Новые права — " + labels((declared | observed) - set(previous.get("permissions") or [])))
     return "\n".join(lines + ["Статическая проверка может пропустить действия. Модуль выполняется в Heroku."])
@@ -3226,7 +3580,7 @@ def _extract_native(
     entry = manifest["entry"]
     prot_meta = manifest.get("protected") if isinstance(manifest.get("protected"), dict) else None
     is_prot = prot_meta is not None
-    if is_prot:
+    if is_prot or manifest.get("_components"):
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
             _check_limits(len(raw), z)
             manifest["_installed_hashes"] = {
@@ -3402,6 +3756,22 @@ def _install_pack(raw):
         return f"{module} · {name} v{version} · файлов {len(entries) - 1}"
 
 
+def _integrity_checks(manifest):
+    if not manifest.get("_installed_hashes"):
+        return ""
+    return (
+        "import hashlib as _pypy_hl\n"
+        + f"_PYPY_EXPECTED_FILES = {manifest.get('_installed_hashes') or {}!r}\n"
+        + "for _pypy_name, _pypy_hash in _PYPY_EXPECTED_FILES.items():\n"
+        + "    _pypy_file = _PYPY_PKG_DIR / _pypy_name\n"
+        + "    if (_pypy_file.is_symlink() or not _pypy_file.is_file()\n"
+        + "            or not _pypy_file.resolve().is_relative_to(_PYPY_PKG_DIR.resolve())\n"
+        + f"            or _pypy_file.stat().st_size > {MAX_FILE_UNPACKED}\n"
+        + "            or _pypy_hl.sha256(_pypy_file.read_bytes()).hexdigest() != _pypy_hash):\n"
+        + '        raise RuntimeError("Нарушена целостность файла " + _pypy_name)\n'
+    )
+
+
 def _render_protected_shim(manifest: dict, package: str, prot_meta: dict, sig_status: str = "unsigned") -> str:
     """Генерирует RAM-only shim: расшифровывает _pypy_protected.bin только в памяти через MetaPathFinder."""
     meta = "\n".join(manifest["metadata"])
@@ -3441,14 +3811,7 @@ def _render_protected_shim(manifest: dict, package: str, prot_meta: dict, sig_st
         + f"_PYPY_PROT = {runtime_prot!r}\n"
         + '_PYPY_BASE = _pypy_pathlib.Path(_pypy_loader.LOADED_MODULES_DIR) / "_pypy"\n'
         + "_PYPY_PKG_DIR = _PYPY_BASE / _PYPY_PACKAGE\n"
-        + f"_PYPY_EXPECTED_FILES = {manifest.get('_installed_hashes') or {}!r}\n"
-        + "for _pypy_name, _pypy_hash in _PYPY_EXPECTED_FILES.items():\n"
-        + "    _pypy_file = _PYPY_PKG_DIR / _pypy_name\n"
-        + "    if (_pypy_file.is_symlink() or not _pypy_file.is_file()\n"
-        + "            or not _pypy_file.resolve().is_relative_to(_PYPY_PKG_DIR.resolve())\n"
-        + f"            or _pypy_file.stat().st_size > {MAX_FILE_UNPACKED}\n"
-        + "            or _pypy_hl.sha256(_pypy_file.read_bytes()).hexdigest() != _pypy_hash):\n"
-        + '        raise RuntimeError("Нарушена целостность файла " + _pypy_name)\n'
+        + _integrity_checks(manifest)
         + '_PYPY_DATA_DIR = _pypy_pathlib.Path(_pypy_loader.LOADED_MODULES_DIR) / "_pypy_data" / _PYPY_CLASS\n'
         + "_PYPY_DATA_DIR.mkdir(parents=True, exist_ok=True)\n"
         + '_PYPY_LIBS_DIR = _PYPY_PKG_DIR / "libs"\n'
@@ -3565,6 +3928,7 @@ def _render_protected_shim(manifest: dict, package: str, prot_meta: dict, sig_st
         + "_pypy_pkg = _pypy_importlib.import_module(_pypy_root)\n"
         + "_pypy_pkg.DATA_DIR = _PYPY_DATA_DIR\n"
         + _pack_runtime(manifest)
+        + _component_flags(manifest, sig_status)
         + "_pypy_pkg.PACKAGE_DIR = _PYPY_PKG_DIR\n"
         + '_pypy_pkg.ASSETS_DIR = _PYPY_PKG_DIR / "assets"\n'
         + f"_pypy_brand = {manifest.get('brand')!r}\n"
@@ -3634,6 +3998,7 @@ def _render_shim(manifest: dict, package: str, sig_status: str = "unsigned") -> 
         + f"_PYPY_CLASS = {class_name!r}\n"
         + '_PYPY_BASE = _pypy_pathlib.Path(_pypy_loader.LOADED_MODULES_DIR) / "_pypy"\n'
         + "_PYPY_PKG_DIR = _PYPY_BASE / _PYPY_PACKAGE\n"
+        + _integrity_checks(manifest)
         + '_PYPY_DATA_DIR = _pypy_pathlib.Path(_pypy_loader.LOADED_MODULES_DIR) / "_pypy_data" / _PYPY_CLASS\n'
         + "_PYPY_DATA_DIR.mkdir(parents=True, exist_ok=True)\n"
         + '_PYPY_LIBS_DIR = _PYPY_PKG_DIR / "libs"\n'
@@ -3648,6 +4013,7 @@ def _render_shim(manifest: dict, package: str, sig_status: str = "unsigned") -> 
         + '_pypy_pkg = _pypy_importlib.import_module("heroku.{}".format(_PYPY_PACKAGE))\n'
         + "_pypy_pkg.DATA_DIR = _PYPY_DATA_DIR\n"
         + _pack_runtime(manifest)
+        + _component_flags(manifest, sig_status)
         + "_pypy_pkg.PACKAGE_DIR = _PYPY_PKG_DIR\n"
         + '_pypy_pkg.ASSETS_DIR = _PYPY_PKG_DIR / "assets"\n'
         + f"_pypy_brand = {manifest.get('brand')!r}\n"
@@ -5020,7 +5386,7 @@ def _panel_callback_decorator():
 
 @loader.tds
 class PypyLoader(loader.Module):
-    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.7.9)"""
+    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.8.0)"""
 
     strings = {
         "name": "PypyLoader",
@@ -5392,6 +5758,7 @@ class PypyLoader(loader.Module):
 
     async def _review_install(self, raw, manifest, sig, state, source_url, event, approved=None):
         declared, observed = await asyncio.to_thread(_permission_report, raw, manifest)
+        _component_policy(manifest, sig)
         permissions = declared | observed
         manifest["_verified_pubkey"] = sig.get("public_key")
         sig["permissions"] = sorted(permissions)
@@ -5853,7 +6220,7 @@ class PypyLoader(loader.Module):
             "_installed_hashes": prev.get("installed_hashes"),
             "_verified_pubkey": prev.get("signature_pubkey"),
         }
-        shim = _render_shim(manifest, prev_pkg)
+        shim = _render_shim(manifest, prev_pkg, sig_status=prev.get("signature_status", "unsigned"))
         if await loader_mod.load_module(shim, message, save_fs=True) is False:
             await utils.answer(message, "❌ Heroku отклонил откат. История не изменена.")
             return
@@ -7835,7 +8202,7 @@ class PypyLoader(loader.Module):
                 "_installed_hashes": prev.get("installed_hashes"),
                 "_verified_pubkey": prev.get("signature_pubkey"),
             }
-            shim = _render_shim(manifest, prev_pkg)
+            shim = _render_shim(manifest, prev_pkg, sig_status=prev.get("signature_status", "unsigned"))
             if not await self._panel_load_module_silent(loader_mod, shim, fallback_msg=win.get("origin_msg")):
                 win["status"] = "❌ Heroku отклонил откат. История не изменена."
                 await self._panel_show("mod_detail")

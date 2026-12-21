@@ -291,6 +291,31 @@ class FakeCore(loader.Module):
             await button["callback"](msg, *button["args"])
             assert expected in answers[-1], answers[-1]
         print("Pulse SDK + вызовы кнопок OK")
+
+        # 11. Standalone C/C++ guest. No Python from the module author.
+        guest = FakeMessage((BUILDER_DIR / "dist/Arena.pypy").read_bytes())
+        guest.message = guest.raw_text = guest.text = ".lm"
+        before = len(fake_loader.loaded)
+        await pypy_inst.lm(guest)
+        assert len(fake_loader.loaded) == before and "WASM" in answers[-1], answers[-1]
+        key = next(iter(pypy_inst._pending_passports()))
+        guest.message = guest.raw_text = guest.text = ".pypypass install " + key
+        await pypy_inst.pypypass(guest)
+        assert len(fake_loader.loaded) == before + 1, answers[-1]
+        arena = await register_source(loader, check_mods, fake_loader.loaded[-1][0], "heroku.modules.Arena_test")
+        check_mods.register_commands(arena)
+        await arena.client_ready(client, db)
+        guest.message = guest.raw_text = guest.text = ".arena"
+        await check_mods.commands["arena"](guest)
+        assert "Арена" in answers[-1], answers[-1]
+        btn = menus[-1][0][0]
+        await btn["callback"](guest, *btn["args"])
+        assert "Очки 1" in answers[-1], answers[-1]
+        guest.message = guest.raw_text = guest.text = ".arenasum 40 2"
+        await check_mods.commands["arenasum"](guest)
+        assert answers[-1] == "42", answers[-1]
+        await arena.on_unload()
+        print("Arena C + C++ WASM, SQLite and button OK")
         print("OK")
     finally:
         utils.answer = orig_answer

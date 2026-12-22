@@ -27,6 +27,7 @@ jobs:
           python3 tests/test_limits.py
           python3 tests/test_dev.py
           python3 tests/test_features.py
+          python3 tests/test_updates.py
 
   components:
     runs-on: ubuntu-latest

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import types
 import zipfile
+from unittest import mock
 from pathlib import Path
 
 HEROKU_DIR = Path(
@@ -154,7 +155,7 @@ class FakeCore(loader.Module):
         for cmd in (
             "lm", "dlm", "pypydlm", "pypypanel", "pypyhub", "pypywm", "pypyguard", "pypytop", "pypyadvisory", "pypyweb", "pypyupdate", "pypyrollback", "pypytrust",
             "pypyinfo", "pypycat", "pypygrep", "pypypin", "pypyunpin",
-            "pypyrm", "pypylog", "pypynotify", "pypybuild", "pypydoctor", "pypyclean", "pypystatus",
+            "pypyrm", "pypylog", "pypynotify", "pypyupdates", "pypybuild", "pypydoctor", "pypyclean", "pypystatus",
         ):
             assert cmd in mods.commands, (cmd, sorted(mods.commands))
         assert pypy_inst.__class__.__name__ == "PypyLoader"
@@ -316,6 +317,57 @@ class FakeCore(loader.Module):
         assert answers[-1] == "42", answers[-1]
         await arena.on_unload()
         print("Arena C + C++ WASM, SQLite and button OK")
+        # 12. One prompt in Saved Messages, persistent policy, and a hot reload.
+        sent = []
+        async def send_private(peer, text, **kwargs):
+            assert peer == "me"
+            sent.append(text)
+        client.send_message = send_private
+        env = mock.patch.dict(os.environ, {"PYPY_CONFIG": str(Path(tmp) / "config.json"),
+                                            "PYPY_BUILDER_PATH": str(Path(tmp) / "no-builder.py")})
+        env.start()
+        await pypy_inst.client_ready(client, db)
+        await pypy_inst._release_tick()
+        assert len(sent) == 1 and "Спрашивать" in sent[0], sent
+        msg.sender_id = client.tg_id
+        msg.message = msg.raw_text = msg.text = ".pypyupdates off"
+        await pypy_inst.pypyupdates(msg)
+        assert "Отключить" in answers[-1], answers[-1]
+        await pypy_inst.on_unload()
+        assert pypy_inst._updates_task.done()
+        reloaded = await register_source(loader, mods, LOADER_SRC, "heroku.modules.PypyLoader_v181")
+        await reloaded.client_ready(client, db)
+        await reloaded._release_tick()
+        assert len(sent) == 1
+        active = []
+        async def reload_module(source, message, save_fs):
+            assert message is None and save_fs
+            new = await register_source(loader, mods, source, "heroku.modules.PypyLoader_v182", origin="<string>")
+            mods.register_commands(new)
+            await new.client_ready(client, db)
+            active.append(new)
+            return True
+
+        fake_loader.load_module = reload_module
+        module = sys.modules[type(reloaded).__module__]
+        next_builder = str(int(module._BU_CURRENT.split(".")[0]) + 1) + ".0.0"
+        next_loader = (module.__version__[0] + 1, 0, 0)
+        upcoming = LOADER_SRC.replace(f'_BU_CURRENT = "{module._BU_CURRENT}"', f'_BU_CURRENT = "{next_builder}"').replace(
+            f'__version__ = {module.__version__}', f'__version__ = {next_loader}')
+        version = dict(sha="a" * 64, notes="Fix", version=next_builder)
+        with mock.patch.object(module, "_bu_release", return_value=version), mock.patch.object(
+                module, "_bu_files", return_value={"PypyLoader.py": upcoming.encode()}):
+            await reloaded._release_action("auto", None)
+            await reloaded._release_tick()
+        assert len(active) == 1 and active[0].__version__ == next_loader
+        assert "установлено" in sent[-1] and "Fix" in sent[-1]
+        assert reloaded._updates_task.done()
+        assert (loaded_dir / f"PypyLoader_{client.tg_id}.py").read_text() == upcoming
+        await active[0]._release_tick()
+        assert len(sent) == 2, sent
+        await active[0].on_unload()
+        env.stop()
+        print("PypyBuilder update preference + live loader replacement OK")
         print("OK")
     finally:
         utils.answer = orig_answer

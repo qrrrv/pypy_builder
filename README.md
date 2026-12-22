@@ -1,9 +1,9 @@
-# PypyBuilder 0.10.0 для Heroku Userbot
+# PypyBuilder 0.10.1 для Heroku Userbot
 
 <p align="center">
   <a href="https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml"><img src="https://github.com/qrrrv/pypy_builder/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
-  <img src="https://img.shields.io/badge/version-0.10.0-blue" alt="version 0.10.0">
-  <img src="https://img.shields.io/badge/PypyLoader-1.8.0-purple" alt="PypyLoader 1.8.0">
+  <img src="https://img.shields.io/badge/version-0.10.1-blue" alt="version 0.10.1">
+  <img src="https://img.shields.io/badge/PypyLoader-1.8.1-purple" alt="PypyLoader 1.8.1">
   <img src="https://img.shields.io/badge/Heroku-2.2.0%2B-orange" alt="Heroku 2.2.0+">
   <img src="https://img.shields.io/badge/Ed25519-RFC%208032-emerald" alt="Ed25519">
   <img src="https://img.shields.io/badge/License-MIT-green" alt="License MIT">
@@ -11,11 +11,17 @@
 
 PypyBuilder собирает один файл `.pypy` для Heroku Userbot. Положи картинки, звук и данные в `assets/`, напиши команды на Python или выбери Rust, C, C++, AssemblyScript либо готовый WebAssembly. В одном модуле можно сочетать несколько языков.
 
-## Что нового в 0.10.0
+## Что нового в 0.10.1
+
+После установки [PypyLoader 1.8.1](PypyLoader.py) бот один раз предложит выбрать, как обновлять билдер и сам загрузчик. Можно получать описание каждого релиза с кнопками «Установить» и «Пропустить», разрешить автоматическую установку или отключить фоновые проверки. До выбора режима проверки отключены.
+
+Если у тебя версия 0.10.0 или старше, один раз обнови PypyLoader вручную. Ответь `.lm` на новый файл `PypyLoader.py`. Сообщение придёт в личный чат с inline-ботом или в «Избранное». Открыть выбор повторно можно через `.pypyupdates`. Подробнее в [инструкции](ИНСТРУКЦИЯ.md#updates).
+
+## Модули на нескольких языках
 
 В [руководстве по компонентам](COMPONENTS.md) есть шаблоны, список инструментов и примеры SDK. В режиме `standalone` ты пишешь только логику своего модуля, а билдер сам создаёт Python-класс для Heroku. В `hybrid` можно оставить существующий `main.py` и вынести отдельные функции в компоненты.
 
-Для знакомства установи [PypyLoader 1.8.0](PypyLoader.py), затем [Arena.pypy](dist/Arena.pypy) ответом `.lm` на файл. Проверь паспорт и подтверди установку через `.pypypass install КОД`. Открой `.arena` или напиши `.arenasum 37 5`. Для запуска WASM нужен Node.js в окружении юзербота. Обычный Python-модуль работает без Node.js.
+Для знакомства установи [PypyLoader 1.8.1](PypyLoader.py), затем [Arena.pypy](dist/Arena.pypy) ответом `.lm` на файл. Проверь паспорт и подтверди установку через `.pypypass install КОД`. Открой `.arena` или напиши `.arenasum 37 5`. Для запуска WASM нужен Node.js в окружении юзербота. Обычный Python-модуль работает без Node.js.
 
 ```bash
 python3 pypy_build.py toolchains
@@ -26,6 +32,7 @@ python3 pypy_build.py init MyMix --with-component c --with-component wasm
 
 ## Сборка автономных модулей
 
+- [0.10.1 · Обновление билдера и PypyLoader](ИНСТРУКЦИЯ.md#updates)
 - [0.10.0 · Компоненты, языки и WASM](COMPONENTS.md)
 
 - [0.9.9 · Подписанные наборы ресурсов .pypypack](FEATURES.md#v9)
@@ -69,7 +76,7 @@ python3 pypy_build.py dev mybox
 > [!WARNING]
 > **Безопасность.** PypyLoader перехватывает `.lm` и `.dlm`, то есть видит каждый модуль, который вы ставите. Перед установкой прочитайте `PypyLoader.py` и устанавливайте только доверенный код.
 
-## Команды в Telegram (PypyLoader v1.8.0)
+## Команды в Telegram (PypyLoader v1.8.1)
 
 | Команда | Алиас | Что делает |
 |---|---|---|
@@ -88,6 +95,7 @@ python3 pypy_build.py dev mybox
 | `.pypypin` / `.pypyunpin <имя>` | — | Заморозить / разморозить версию для массового `.pypyupdate` |
 | `.pypyrm <имя> [--purge]` | — | Полностью выгрузить и удалить модуль (с `--purge` — и его `_pypy_data/`) |
 | `.pypytrust [...]` | — | Доверенные и отозванные ключи Ed25519, `revoke-url`, `sync`, `strict on/off` |
+| `.pypyupdates [ask\|auto\|off\|check]` | — | Режим обновлений PypyBuilder и PypyLoader, проверка релиза вручную |
 | `.pypynotify [on\|off\|check\|часы]` | — | Тихие уведомления об обновах в Избранное (без автоустановки, выключены по умолчанию) |
 | `.pypydoctor <путь>` | — | Диагностика проекта без запуска модуля |
 | `.pypybuild <путь> [--install] [--optimize] [--bundle-deps] [--embed-assets] [--protect] [--watermark]` | — | Собрать `.pypy` прямо из Telegram через `pypy_build.py` |
@@ -147,8 +155,9 @@ my_module/
   python3 pypy_build.py config set owner @author
   python3 pypy_build.py config show
   ```
-* **Команды `pypy_build.py` (v0.10.0):**
+* **Команды `pypy_build.py` (v0.10.1):**
   ```bash
+  python3 pypy_build.py self-update [ask|auto|off|check|install ВЕРСИЯ]
   python3 pypy_build.py toolchains
   python3 pypy_build.py init Name --lang c|cpp|rust|assemblyscript|wasm [--target wasm|native|both]
   python3 pypy_build.py init Name --with-component c --with-component rust
@@ -206,7 +215,7 @@ python3 pypy_build.py check-wm suspect.py --ref dist/MyMod.fp.json --key dev.pyp
 В Telegram можно быстро проверить файл или ссылку командой `.pypywm` (обычный `.pypyinfo` вотермарки не показывает).
 
 
-## Экосистема v0.10.0 / PypyLoader v1.8.0
+## Экосистема v0.10.1 / PypyLoader v1.8.1
 
 * **Видимый авторский бренд (`brand`):** настрой один раз (`pypy_build.py brand set badge "⚡ XD"` и `brand set channel https://t.me/plugin_XD`), либо положи `brand.json` / `# meta brand_badge:` в модуль. При подписании Ed25519 бренд защищён от подделки, показывается в `PypyHub`, `.pypyinfo`, `.pypystatus` и доступен внутри модуля как `from . import BRAND` и `self.pypy_brand_html()`.
 * **PypyGuard (песочница):** в реальном времени блокирует для непроверенных `.pypy` запуск процессов (`subprocess`/`os.system`), чтение `.session`/`.pypykey`, доступ к `client.session` и запись вне своей `DATA_DIR` (`.pypyguard`).
@@ -239,8 +248,9 @@ PYTHONDONTWRITEBYTECODE=1 HEROKU_NO_GIT=1 /data/data/com.termux/files/usr/bin/py
 
 ## Файлы
 
-* `pypy_build.py` (v0.10.0) — CLI SDK;
-* `PypyLoader.py` (v1.8.0) и `PypyLoader.wrapper.pypy` — модуль-установщик для Heroku;
+* `pypy_build.py` (v0.10.1) — CLI SDK;
+* `PypyLoader.py` (v1.8.1) и `PypyLoader.wrapper.pypy` — модуль-установщик для Heroku;
+* `pypy_updates.py` — проверка и установка релизов GitHub
 * `pypy_components.py`, `pypy_engine.py`, `pypy_runtime.py` — компиляция, проверка и запуск компонентов
 * [COMPONENTS.md](COMPONENTS.md), `example_components/` и `dist/Arena.pypy` — модуль на C и C++ с кнопками и SQLite
 * `pypy_assets.py`, `pypy_deps.py` и `pypy_embed.py` — ресурсы и зависимости

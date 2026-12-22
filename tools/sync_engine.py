@@ -16,6 +16,10 @@ engine = (root / "pypy_engine.py").read_text(encoding="utf-8")
 engine = "import threading\n\n" + engine[engine.index("COMPONENT_INDEX = "):]
 updated = (head + start + engine.rstrip() + "\n\n_GUEST_HASHES = " + repr(hashes) +
            "\nloader._pypy_wasm_v1 = wasm_worker\n" + end + tail)
+start, end = "# BEGIN SHARED UPDATES\n", "# END SHARED UPDATES\n"
+shared = (root / "pypy_updates.py").read_text(encoding="utf-8").split(start, 1)[1].split(end, 1)[0]
+before, rest = updated.split(start, 1)
+updated = before + start + shared + end + rest.split(end, 1)[1]
 if "--check" in sys.argv:
     if updated != old:
         raise SystemExit("Run python3 tools/sync_engine.py")

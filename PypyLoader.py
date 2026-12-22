@@ -1,13 +1,13 @@
 # meta developer: @JavaScript_XD
 # scope: heroku_min 2.2.0
 
-"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.8.0 / PypyBuilder v0.10.0).
+"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.8.1 / PypyBuilder v0.10.1).
 
 Модуль-расширение загрузчика. Перехватывает .lm и .dlm, обучая их ставить
 настоящие zip-архивы .pypy (с исходниками, ассетами и libs/) из файлов, прямых URL
 и обычных ссылок на GitHub-репозитории (https://github.com/user/repo).
 
-Возможности v1.8.0:
+Возможности v1.8.1:
   • .pypydoctor <путь> для диагностики и .pypybuild для сборки локального проекта.
   • интерактивная Rich Message панель и Витрина модулей PypyHub (.pypypanel / .pyp / .pypyhub / .pyhub):
   • постоянная папка данных loaded_modules/_pypy_data/<ClassName>/
@@ -192,7 +192,8 @@ _META_UPDATE_URL_RE = re.compile(
 )
 _URL_FIND_RE = re.compile(r"https?://[^\s<>\"']+")
 
-__version__ = (1, 8, 0)
+__version__ = (1, 8, 1)
+_BU_CURRENT = "0.10.1"
 
 
 class ArchiveRejected(ValueError):
@@ -4192,13 +4193,246 @@ def _format_sig_line(sig_result: dict) -> str:
     return "⚪ <b>Подпись:</b> архив без цифровой подписи"
 
 
+# BEGIN SHARED UPDATES
+_BU_REPO = "qrrrv/pypy_builder"
+_BU_API = "https://api.github.com/repos/" + _BU_REPO + "/releases/"
+_BU_SITE = "https://github.com/" + _BU_REPO + "/releases/"
+_BU_INTERVAL = 24 * 3600
+_BU_MODES = {"ask": "Спрашивать перед установкой", "auto": "Обновлять автоматически", "off": "Отключить"}
+_BU_LIMIT = 20 * 1024 * 1024
+
+
+def _bu_version(text):
+    if not isinstance(text, str) or not re.fullmatch(r"(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}", text, re.ASCII):
+        raise ValueError("Нужна версия вида 0.10.1")
+    return tuple(map(int, text.split(".")))
+
+
+def _bu_validate_url(url, host):
+    parsed = urllib.parse.urlsplit(url)
+    allowed = {host}
+    if host == "github.com":
+        allowed.update({"release-assets.githubusercontent.com", "objects.githubusercontent.com",
+                        "github-releases.githubusercontent.com"})
+    if parsed.scheme != "https" or parsed.netloc not in allowed:
+        raise ValueError("Недопустимый адрес загрузки обновления")
+
+
+def _bu_fetch(url, limit, host):
+    class Redirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            _bu_validate_url(newurl, host)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    _bu_validate_url(url, host)
+    request = urllib.request.Request(url, headers={"User-Agent": "PypyBuilder-Updates"})
+    with urllib.request.build_opener(Redirect()).open(request, timeout=15) as result:
+        _bu_validate_url(result.geturl(), host)
+        raw = result.read(limit + 1)
+        if result.status != 200 or not raw or len(raw) > limit:
+            raise ValueError("Неверный размер ответа GitHub")
+        return raw
+
+
+def _bu_release(version=None):
+    if version is not None:
+        _bu_version(version)
+    url = _BU_API + ("tags/v" + version if version else "latest")
+    doc = json.loads(_bu_fetch(url, 512 * 1024, "api.github.com"))
+    if not isinstance(doc, dict) or doc.get("draft") is not False or doc.get("prerelease") is not False:
+        raise ValueError("Ожидается опубликованный стабильный релиз")
+    tag = doc.get("tag_name")
+    if not isinstance(tag, str) or not tag.startswith("v") or (version and tag != "v" + version):
+        raise ValueError("Неверный тег GitHub")
+    _bu_version(tag[1:])
+    if doc.get("html_url") != _BU_SITE + "tag/" + tag:
+        raise ValueError("Другой источник обновления")
+    filename = "pypy_builder_" + tag + ".zip"
+    assets = [a for a in doc.get("assets", []) if isinstance(a, dict) and a.get("name") == filename]
+    if len(assets) != 1:
+        raise ValueError("В релизе отсутствует однозначный ZIP билдера")
+    item = assets[0]
+    target = _BU_SITE + "download/" + tag + "/" + filename
+    digest, size = item.get("digest"), item.get("size")
+    if (item.get("browser_download_url") != target or item.get("state") != "uploaded"
+            or not isinstance(digest, str) or not re.fullmatch("sha256:[0-9a-f]{64}", digest)
+            or type(size) is not int or not 0 < size <= _BU_LIMIT):
+        raise ValueError("Не удалось подтвердить адрес, размер и SHA-256 релиза")
+    notes = str(doc.get("body") or doc.get("name") or "").strip()
+    return dict(version=tag[1:], url=target, sha=digest[7:], size=size,
+                notes=notes[:1900] + ("…" if len(notes) > 1900 else ""))
+
+
+def _bu_files(release):
+    raw = _bu_fetch(release["url"], release["size"], "github.com")
+    if len(raw) != release["size"] or hashlib.sha256(raw).hexdigest() != release["sha"]:
+        raise ValueError("SHA-256 архива не совпадает с GitHub")
+    files, seen = {}, set()
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = archive.infolist()
+        if len(entries) > 500 or sum(e.file_size for e in entries) > 64 * 1024 * 1024:
+            raise ValueError("Превышен лимит распаковки")
+        for entry in entries:
+            name = entry.filename.rstrip("/")
+            parts = name.split("/")
+            kind = stat.S_IFMT(entry.external_attr >> 16)
+            if (parts[0] != "pypy_builder" or any(part in {"", ".", "..", ".git"} for part in parts)
+                    or "\\" in name or ":" in name or name.casefold() in seen or entry.flag_bits & 1
+                    or kind not in {0, stat.S_IFDIR if entry.is_dir() else stat.S_IFREG}
+                    or entry.file_size > 16 * 1024 * 1024):
+                raise ValueError("Небезопасный путь или запись ZIP")
+            seen.add(name.casefold())
+            if entry.is_dir():
+                continue
+            if len(parts) < 2:
+                raise ValueError("Нет имени файла")
+            rel = "/".join(parts[1:])
+            files[rel] = archive.read(entry)
+    required = {"pypy_build.py", "pypy_sdk.py", "pypy_preview.py", "PypyLoader.py"}
+    if not required.issubset(files):
+        raise ValueError("Неполная сборка PypyBuilder")
+    if _bu_script_version(files["pypy_build.py"]) != release["version"]:
+        raise ValueError("Версия архива расходится с тегом")
+    for rel, data in files.items():
+        if "/" not in rel and rel.endswith(".py"):
+            compile(data, rel, "exec", dont_inherit=True)
+    return files
+
+
+def _bu_script_version(src):
+    match = re.search(rb"""^TOOL_VERSION\s*=\s*['"]([0-9.]+)['"]""", src[:8192], re.M)
+    if not match:
+        raise ValueError("Не определена версия pypy_build.py")
+    version = match[1].decode()
+    _bu_version(version)
+    return version
+
+
+def _bu_read(path):
+    if not path.exists():
+        return {}
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("Повреждены настройки обновления")
+    return doc
+
+
+def _bu_write(path, data, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temp = pathlib.Path(handle.name)
+        try:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.chmod(temp, mode)
+            handle.close()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def _bu_save(path, state):
+    _bu_write(path, json.dumps(state, ensure_ascii=False, indent=2).encode())
+
+
+def _bu_cli_config(root):
+    override = os.environ.get("PYPY_CONFIG")
+    folder = (pathlib.Path(override).expanduser().resolve().parent if override else
+              pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or pathlib.Path.home() / ".config") / "pypy_builder")
+    key = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:20]
+    return folder / ("updates-" + key + ".json")
+
+
+def _bu_managed(name):
+    if "/" in name:
+        return name.split("/")[0] in {"tools", "dist", "example", "example_sdk", "example_components", "tests"}
+    return (re.fullmatch(r"pypy_[a-z0-9_]+\.py", name) or name in {
+        "pypy", "PypyLoader.py", "PypyLoader.wrapper.pypy", "README.md", "CHANGES.txt",
+        "FEATURES.md", "COMPONENTS.md", "SDK.md", "ИНСТРУКЦИЯ.md", "LICENSE"})
+
+
+def _bu_plan(root, current, release, files):
+    if root != root.resolve() or (root / ".git").exists() or root in {pathlib.Path.home(), root.parent}:
+        raise ValueError("Для автоматического обновления нужна отдельная папка распакованного билдера без .git")
+    if _bu_version(current) >= _bu_version(release["version"]):
+        raise ValueError("Понижение версии запрещено")
+    # Keep local projects, edited samples, and unknown files. Identify edits against
+    # the previous official ZIP, not against a locally writable file list.
+    previous = _bu_files(_bu_release(current))
+    changes, kept = [], []
+    for name in sorted(files, key=lambda n: (n == "pypy_build.py", n)):
+        if not _bu_managed(name):
+            continue
+        path = root / name
+        if path.resolve() != path or path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError("Необычный путь в папке билдера")
+        old = path.read_bytes() if path.exists() else None
+        if old == files[name]:
+            continue
+        if old is not None and old != previous.get(name):
+            if "/" in name and not name.startswith("tools/"):
+                kept.append(name)
+                continue
+            raise ValueError("Локальные правки в " + name + ". Сохрани их и обнови вручную")
+        mode = stat.S_IMODE(path.stat().st_mode) & 0o777 if old is not None else (
+            0o755 if name in {"pypy", "pypy_build.py"} else 0o644)
+        changes.append((path, old, mode, files[name]))
+    return changes, kept
+
+
+class _BuilderPatch:
+    """Hold only a short file transaction. Backups are outside the project."""
+
+    def __init__(self, root, changes):
+        self.root, self.changes = root, changes
+        self.backup = None
+        self.written = []
+
+    def apply(self):
+        if not self.changes:
+            return
+        self.backup = pathlib.Path(tempfile.mkdtemp(prefix=self.root.name + "_backup_", dir=self.root.parent))
+        try:
+            for path, old, mode, new in self.changes:
+                if path.resolve() != path or path.is_symlink() or (path.read_bytes() if path.exists() else None) != old:
+                    raise ValueError("Файлы изменились во время обновления")
+                if old is not None:
+                    _bu_write(self.backup / path.relative_to(self.root), old, mode)
+                _bu_write(path, new, mode)
+                self.written.append((path, old, mode, new))
+        except BaseException:
+            self.rollback()
+            raise
+
+    def rollback(self):
+        while self.written:
+            path, old, mode, new = self.written.pop()
+            if path.resolve() != path or path.read_bytes() != new:
+                raise ValueError("Файл изменился после обновления. Используй резервную копию")
+            if old is None:
+                path.unlink()
+            else:
+                _bu_write(path, old, mode)
+
+
+def _bu_newer(version, current):
+    return _bu_version(version) > _bu_version(current)
+
+
+def _bu_due(state):
+    return (state.get("mode") in ("ask", "auto")
+            and not 0 <= time.time() - state.get("checked", 0) < _BU_INTERVAL)
+# END SHARED UPDATES
+
+
 def _find_builder_script() -> pathlib.Path | None:
     env_path = os.environ.get("PYPY_BUILDER_PATH")
     candidates: list[pathlib.Path] = []
     if env_path:
         configured = pathlib.Path(env_path).expanduser()
         return configured.resolve() if configured.is_file() else None
-    here = pathlib.Path(__file__).resolve().parent
+    here = pathlib.Path(globals().get("__file__") or "PypyLoader.py").resolve().parent
     candidates.extend(
         [
             here / "pypy_build.py",
@@ -5386,7 +5620,7 @@ def _panel_callback_decorator():
 
 @loader.tds
 class PypyLoader(loader.Module):
-    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.8.0)"""
+    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.8.1)"""
 
     strings = {
         "name": "PypyLoader",
@@ -5505,6 +5739,9 @@ class PypyLoader(loader.Module):
     async def client_ready(self, client=None, db=None):
         self._panel_win = self._new_panel_win()
         self._notify_task = None
+        self._updates_wake = asyncio.Event()
+        if self._release_owner():
+            self._updates_task = asyncio.create_task(self._release_loop())
         _get_guard_and_metrics()
         _get_webapp_server()
         try:
@@ -5515,6 +5752,10 @@ class PypyLoader(loader.Module):
             logger.exception("PypyLoader: не удалось запустить фоновую проверку обнов")
 
     async def on_unload(self):
+        task = getattr(self, "_updates_task", None)
+        if task and not task.done() and task is not getattr(self, "_updates_applying", None):
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         await self._release_panel_form()
         with contextlib.suppress(Exception):
             await _get_webapp_server().stop()
@@ -6757,6 +6998,300 @@ class PypyLoader(loader.Module):
             except Exception:
                 logger.exception("PypyLoader: ошибка в _notify_loop")
                 await asyncio.sleep(300)
+
+    def _release_owner(self):
+        client = getattr(self, "_client", None) or getattr(self, "client", None)
+        return getattr(client, "tg_id", None) or getattr(self, "tg_id", None)
+
+    def _release_path(self):
+        owner = self._release_owner()
+        if type(owner) is not int or owner <= 0:
+            raise ValueError("Аккаунт Heroku ещё не готов")
+        return _state_path().parent / f"builder-updates-{owner}.json"
+
+    def _release_lock(self):
+        return self.__dict__.setdefault("_updates_lock", asyncio.Lock())
+
+    def _release_prefix(self):
+        return _html_escape(self.get_prefix() if hasattr(self, "get_prefix") else ".")
+
+    def _release_local(self):
+        path = _find_builder_script()
+        if not path or path.name != "pypy_build.py" or _builder_version(path) == (0, 0, 0):
+            return None
+        return path.parent
+
+    async def _release_message(self, text, rows=None):
+        inline = getattr(self, "inline", None)
+        if getattr(inline, "init_complete", False):
+            try:
+                opts = {"disable_web_page_preview": True}
+                if rows:
+                    opts["reply_markup"] = inline.generate_markup(rows)
+                await inline.bot.send_message(self._release_owner(), text, **opts)
+                return
+            except Exception:
+                logger.debug("PypyBuilder: использую Избранное для уведомления")
+        client = getattr(self, "_client", None) or getattr(self, "client", None)
+        await client.send_message("me", text, parse_mode="html", link_preview=False)
+
+    async def _release_setup(self, state):
+        root = self._release_local()
+        prefix = self._release_prefix()
+        token = secrets.token_hex(8)
+        target = "PypyLoader " + ".".join(map(str, __version__))
+        if root:
+            version = ".".join(map(str, _builder_version(root / "pypy_build.py")))
+            target += f" и PypyBuilder {version} в <code>{_html_escape(str(root))}</code>"
+        else:
+            target += ". Локальный PypyBuilder не найден"
+        target += "\nТекущий режим — " + _BU_MODES.get(state.get("mode"), "не выбран")
+        text = (
+            "🧩 <b>Как обновлять PypyBuilder?</b>\n\n" + target + ".\n"
+            "Раз в сутки можно проверять стабильные релизы "
+            '<a href="https://github.com/qrrrv/pypy_builder/releases">qrrrv/pypy_builder</a>.\n\n'
+            "💬 <b>Спрашивать</b> — покажу изменения и дождусь решения для каждой версии.\n"
+            "⚡ <b>Автоматически</b> — установлю новый код без повторного запроса и пришлю список изменений.\n"
+            "🔕 <b>Отключить</b> — без фоновых проверок.\n\n"
+            "Режим можно изменить в любой момент. Модули .pypy обновляются отдельно.\n"
+            f"Выбрать или изменить режим можно командой <code>{prefix}pypyupdates ask</code>, "
+            f"<code>{prefix}pypyupdates auto</code> или <code>{prefix}pypyupdates off</code>."
+        )
+        rows = [[{"text": label, "data": f"pyrel:{token}:{mode}"}] for mode, label in _BU_MODES.items()]
+        await self._release_message(text, rows)
+        state.update(prompted=True, setup=token, offered=str(root) if root else None)
+        _bu_save(self._release_path(), state)
+
+    def _release_mode(self, state, mode):
+        root = self._release_local()
+        state.clear()
+        state.update(mode=mode, prompted=True, root=str(root) if root else None)
+        _bu_save(self._release_path(), state)
+        if root:
+            with contextlib.suppress(OSError):
+                _bu_save(_bu_cli_config(root), {"managed": True})
+        if hasattr(self, "_updates_wake"):
+            self._updates_wake.set()
+        return "✅ " + _BU_MODES[mode] + f". Настройки — <code>{self._release_prefix()}pypyupdates</code>"
+
+    def _release_targets(self, state, version):
+        root = self._release_local()
+        selected = state.get("root") if state.get("mode") else (str(root) if root else None)
+        if selected and (not root or str(root) != selected):
+            raise ValueError("Изменился путь к билдеру. Выбери режим заново через .pypyupdates")
+        old = None
+        if selected:
+            old = _bu_script_version((root / "pypy_build.py").read_bytes()[:8192])
+        local = bool(old and _bu_newer(version, old))
+        return root if local else None, old, _bu_newer(version, _BU_CURRENT)
+
+    def _release_info(self, release, root, old, update_loader):
+        version = release["version"]
+        lines = [f"📦 <b>Обновление PypyBuilder {version}</b>"]
+        if root:
+            lines.append(f"Билдер {old} → {version}")
+        if update_loader:
+            lines.append(f"Загрузчик PypyLoader из релиза {version}")
+        notes = re.sub(r"(?m)^#{1,6}\s+", "", release["notes"]).replace("**", "").replace("`", "")
+        notes = re.sub(r"\[([^\]\n]+)\]\(https?://[^)\n]+\)", r"\1", notes)
+        if notes:
+            lines.extend(["", _html_escape(notes)])
+        lines.extend(["", f'<a href="{_BU_SITE}tag/v{version}">Полный список изменений</a>'])
+        return "\n".join(lines)
+
+    async def _release_apply(self, state, release, root, old, update_loader, context):
+        files = await asyncio.to_thread(_bu_files, release)
+        source = files["PypyLoader.py"].decode("utf-8-sig")
+        marker = re.search(r'^_BU_CURRENT = "([0-9.]+)"$', source, re.M)
+        ver = re.search(r"^__version__ = \((\d+), (\d+), (\d+)\)$", source, re.M)
+        if (not marker or marker[1] != release["version"] or not ver or
+                tuple(map(int, ver.groups())) < __version__ or "class PypyLoader(loader.Module)" not in source):
+            raise ValueError("Несовместимая версия PypyLoader в архиве")
+        changes, kept = (await asyncio.to_thread(_bu_plan, root, old, release, files) if root else ([], []))
+        if _bu_read(self._release_path()) != state or self._release_targets(state, release["version"]) != (root, old, update_loader):
+            raise ValueError("Настройки или путь изменились. Повтори проверку")
+        if update_loader:
+            core = self.lookup("LoaderMod")
+            if not core or not callable(getattr(core, "_check_pass", None)):
+                raise ValueError("Heroku не может проверить разрешение на установку")
+            try:
+                blocked = await core._check_pass(context)
+            except Exception as exc:
+                raise ValueError("Открой Heroku и пройди проверку установки модулей") from exc
+            if blocked:
+                raise ValueError("Heroku запросил подтверждение установки модулей")
+        patch = _BuilderPatch(root, changes)
+        previous = getattr(self, "__source__", "")
+        if update_loader and isinstance(previous, str) and previous:
+            _bu_write(self._release_path().with_suffix(".py.bak"), previous.encode())
+        self._updates_applying = asyncio.current_task()
+        try:
+            patch.apply()
+            if update_loader:
+                try:
+                    if await core.load_module(source, None, save_fs=True) is not True:
+                        raise ValueError("Heroku отклонил обновление PypyLoader")
+                except BaseException:
+                    patch.rollback()
+                    if getattr(self, "_unloading", False) and isinstance(previous, str) and previous:
+                        await core.load_module(previous, None, save_fs=True)
+                    raise
+        finally:
+            self._updates_applying = None
+        state.pop("pending", None)
+        state.pop("skip", None)
+        state.update(installed=release["version"], checked=int(time.time()))
+        if patch.backup:
+            state["backup"] = str(patch.backup)
+        _bu_save(self._release_path(), state)
+        return ("✅ Обновление " + release["version"] + " установлено." +
+                (f" Сохранено изменённых примеров и файлов: {len(kept)}." if kept else ""))
+
+    async def _release_check(self, state, *, manual=False, install=None, context=None):
+        path = self._release_path()
+        release = await asyncio.to_thread(_bu_release)
+        version = release["version"]
+        root, old, update_loader = self._release_targets(state, version)
+        pending = state.get("pending") or {}
+        if install and (version != install or pending.get("version") != version
+                        or pending.get("sha") != release["sha"]
+                        or pending.get("root") != (str(root) if root else None)):
+            raise ValueError("Релиз или установка изменились. Повтори .pypyupdates check")
+        if not root and not update_loader:
+            state.pop("pending", None)
+            state["checked"] = int(time.time())
+            _bu_save(path, state)
+            return "✅ Обновлений нет. Последний релиз " + version
+        if not manual and state.get("skip") == version:
+            state["checked"] = int(time.time())
+            _bu_save(path, state)
+            return "Версия пропущена"
+        auto = not manual and state.get("mode") == "auto"
+        info = self._release_info(release, root, old, update_loader)
+        if auto or install:
+            result = await self._release_apply(state, release, root, old, update_loader, context)
+            if auto:
+                state["receipt"] = result + "\n\n" + info
+                _bu_save(path, state)
+                await self._release_receipt(state)
+            return result
+        if manual or pending.get("version") != version or pending.get("sha") != release["sha"]:
+            token = secrets.token_hex(8)
+            prefix = self._release_prefix()
+            info += (f"\n\nУстановить? <code>{prefix}pypyupdates install {version}</code>\n"
+                     f"Пропустить эту версию — <code>{prefix}pypyupdates skip {version}</code>")
+            rows = [[{"text": "Установить " + version, "data": f"pyrel:{token}:install"},
+                     {"text": "Пропустить", "data": f"pyrel:{token}:skip"}]]
+            await self._release_message(info, rows)
+            state["pending"] = dict(version=version, sha=release["sha"], token=token,
+                                    root=str(root) if root else None)
+        state["checked"] = int(time.time())
+        _bu_save(path, state)
+        return "📨 Описание релиза и выбор отправлены в личные сообщения или Избранное."
+
+    async def _release_receipt(self, state):
+        await self._release_message(state["receipt"])
+        state.pop("receipt")
+        _bu_save(self._release_path(), state)
+
+    async def _release_tick(self):
+        async with self._release_lock():
+            state = _bu_read(self._release_path())
+            if state.get("receipt"):
+                await self._release_receipt(state)
+            if not state.get("prompted") and not state.get("mode"):
+                await self._release_setup(state)
+            elif _bu_due(state):
+                await self._release_check(state)
+
+    async def _release_loop(self):
+        await asyncio.sleep(6)
+        while not getattr(self, "_unloading", False):
+            self._updates_wake.clear()
+            delay = 3600
+            try:
+                await self._release_tick()
+                state = _bu_read(self._release_path())
+                delay = _BU_INTERVAL
+                if state.get("mode") in ("ask", "auto"):
+                    delay = max(60, min(delay, _BU_INTERVAL + state.get("checked", 0) - time.time()))
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning("PypyBuilder: ошибка проверки обновлений (%s)", type(exc).__name__)
+                with contextlib.suppress(Exception):
+                    state = _bu_read(self._release_path())
+                    if state.get("mode") == "auto" and not state.get("receipt") and time.time() - state.get("failed", 0) > _BU_INTERVAL:
+                        await self._release_message(self._release_error(exc))
+                        state["failed"] = int(time.time())
+                        _bu_save(self._release_path(), state)
+            if getattr(self, "_unloading", False):
+                return
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._updates_wake.wait(), timeout=delay)
+
+    def _release_error(self, exc):
+        detail = str(exc) if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError) else "Проверь доступ к GitHub и права на папку"
+        return "⚠️ Обновление не выполнено. " + _html_escape(detail[:300]) + f"\nПовторить — <code>{self._release_prefix()}pypyupdates check</code>"
+
+    async def _release_action(self, action, context, *, token=None, version=None):
+        async with self._release_lock():
+            state = _bu_read(self._release_path())
+            if action in _BU_MODES:
+                root = self._release_local()
+                if token and (token != state.get("setup") or state.get("offered") != (str(root) if root else None)):
+                    raise ValueError("Выбор устарел. Открой .pypyupdates")
+                return self._release_mode(state, action)
+            if action == "check":
+                return await self._release_check(state, manual=True, context=context)
+            if action in {"skip", "install"}:
+                pending = state.get("pending") or {}
+                if (not pending or (token and token != pending.get("token"))
+                        or (not token and version != pending.get("version"))):
+                    raise ValueError("Сначала выполни .pypyupdates check")
+                if action == "skip":
+                    state["skip"] = pending["version"]
+                    state.pop("pending")
+                    _bu_save(self._release_path(), state)
+                    return "Версия " + pending["version"] + " пропущена."
+                return await self._release_check(state, manual=True, install=pending["version"], context=context)
+            if action:
+                raise ValueError("Используй .pypyupdates для просмотра команд")
+            await self._release_setup(state)
+            mode = _BU_MODES.get(state.get("mode"), "не выбран")
+            return f"Режим — {mode}. Настройки отправлены в личные сообщения или Избранное.\nПроверить — <code>{self._release_prefix()}pypyupdates check</code>"
+
+    @loader.command(ru_doc="[ask|auto|off|check|install ВЕРСИЯ|skip ВЕРСИЯ] | Обновления билдера и PypyLoader")
+    async def pypyupdates(self, message):
+        """Configure updates of PypyBuilder and PypyLoader."""
+        if not self._release_owner() or getattr(message, "sender_id", None) != self._release_owner():
+            return
+        args = (utils.get_args_raw(message) or "").lower().split()
+        try:
+            action = args[0] if args else ""
+            if len(args) != (2 if action in {"install", "skip"} else int(bool(action))):
+                raise ValueError("Проверь аргументы .pypyupdates")
+            text = await self._release_action(action, message, version=args[1] if len(args) == 2 else None)
+        except Exception as exc:
+            text = self._release_error(exc)
+        await utils.answer(message, text)
+
+    @_panel_callback_decorator()
+    async def pypy_release_callback(self, call):
+        data = str(getattr(call, "data", ""))
+        match = re.fullmatch(r"pyrel:([0-9a-f]{16}):(ask|auto|off|install|skip)", data)
+        if not match or not self._release_owner() or getattr(call, "sender_id", None) != self._release_owner():
+            return
+        with contextlib.suppress(Exception):
+            await call.answer()
+        try:
+            text = await self._release_action(match[2], call, token=match[1])
+        except Exception as exc:
+            text = self._release_error(exc)
+        try:
+            await call.edit(text=text, reply_markup=[])
+        except Exception:
+            await self._release_message(text)
 
     @loader.command(ru_doc="<путь> | Проверить проект без запуска кода")
     async def pypydoctor(self, message: Message):

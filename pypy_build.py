@@ -56,7 +56,7 @@ import urllib.parse
 import zipfile
 from pathlib import Path, PurePosixPath
 
-TOOL_VERSION = "0.10.0"
+TOOL_VERSION = "0.10.1"
 
 NATIVE_FORMAT = "heroku-pypy"
 NATIVE_FORMAT_VERSION = 1
@@ -151,6 +151,7 @@ META_BRAND_RE = re.compile(
 )
 
 SUBCOMMANDS = {
+    "self-update",
     "toolchains",
     "pack",
     "lib",
@@ -4759,6 +4760,7 @@ def _build_parser(prog: str = "pypy_build.py") -> argparse.ArgumentParser:
             "  pypy_build.py pack <assets> --module CLASS --name NAME --sign-key FILE [--revision N]\n"
             "  pypy_build.py lib <package|file.py> [--name NAME] [-o FILE.pypylib]\n"
             "  pypy_build.py repo <source> [-o DIR] [--repo-url URL] [--zip FILE]\n"
+            "  pypy_build.py self-update [ask|auto|off|check|install ВЕРСИЯ]\n"
             "  pypy_build.py toolchains\n"
             "  pypy_build.py init [Name] [--lang python|rust|c|cpp|assemblyscript|wasm] [-d DIR] [--developer @author] [--sdk] [-i]\n"
             "  pypy_build.py doctor <source> [--strict]\n"
@@ -5705,6 +5707,21 @@ def _run_advisory(argv: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    result = _dispatch_cli(argv)
+    if (result == 0 and argv is None and sys.stdin.isatty() and sys.stdout.isatty()
+            and len(sys.argv) > 1 and sys.argv[1] not in {"self-update", "--version", "-h", "--help"}
+            and (Path(__file__).parent / "pypy_updates.py").is_file()):
+        try:
+            from pypy_updates import cli_updates
+            cli_updates(Path(__file__).resolve().parent, TOOL_VERSION)
+        except (KeyboardInterrupt, EOFError):
+            print("Настройка обновлений прервана")
+        except Exception as exc:
+            print("Не удалось обновить PypyBuilder:", str(exc), file=sys.stderr)
+    return result
+
+
+def _dispatch_cli(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
         if raw_argv == ["--version"]:
@@ -5712,6 +5729,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if raw_argv and raw_argv[0] in SUBCOMMANDS:
             cmd, rest = raw_argv[0], raw_argv[1:]
+            if cmd == "self-update":
+                try:
+                    from pypy_updates import cli_updates
+                    return cli_updates(Path(__file__).resolve().parent, TOOL_VERSION, rest)
+                except Exception as exc:
+                    raise BuildError(f"Обновление не выполнено: {exc}") from exc
             if cmd == "toolchains":
                 from pypy_components import toolchains
                 return toolchains()

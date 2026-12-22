@@ -1,13 +1,13 @@
 # meta developer: @JavaScript_XD
 # scope: heroku_min 2.2.0
 
-"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.8.1 / PypyBuilder v0.10.1).
+"""PypyLoader — нативные .pypy-архивы для Heroku Userbot (v1.8.2 / PypyBuilder v0.10.2).
 
 Модуль-расширение загрузчика. Перехватывает .lm и .dlm, обучая их ставить
 настоящие zip-архивы .pypy (с исходниками, ассетами и libs/) из файлов, прямых URL
 и обычных ссылок на GitHub-репозитории (https://github.com/user/repo).
 
-Возможности v1.8.1:
+Возможности v1.8.2:
   • .pypydoctor <путь> для диагностики и .pypybuild для сборки локального проекта.
   • интерактивная Rich Message панель и Витрина модулей PypyHub (.pypypanel / .pyp / .pypyhub / .pyhub):
   • постоянная папка данных loaded_modules/_pypy_data/<ClassName>/
@@ -192,8 +192,8 @@ _META_UPDATE_URL_RE = re.compile(
 )
 _URL_FIND_RE = re.compile(r"https?://[^\s<>\"']+")
 
-__version__ = (1, 8, 1)
-_BU_CURRENT = "0.10.1"
+__version__ = (1, 8, 2)
+_BU_CURRENT = "0.10.2"
 
 
 class ArchiveRejected(ValueError):
@@ -5620,7 +5620,7 @@ def _panel_callback_decorator():
 
 @loader.tds
 class PypyLoader(loader.Module):
-    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.8.1)"""
+    """Установщик нативных .pypy + PypyHub, PypyGuard, PypyTop, Mini Apps, Delta, Kill-Switch и Бренд автора (v1.8.2)"""
 
     strings = {
         "name": "PypyLoader",
@@ -7260,6 +7260,20 @@ class PypyLoader(loader.Module):
             await self._release_setup(state)
             mode = _BU_MODES.get(state.get("mode"), "не выбран")
             return f"Режим — {mode}. Настройки отправлены в личные сообщения или Избранное.\nПроверить — <code>{self._release_prefix()}pypyupdates check</code>"
+
+    @loader.command(ru_doc="| Скачать навык создания модулей PypyBuilder для ИИ")
+    async def pypyskill(self, message):
+        """Get the AI skill for this release of PypyBuilder."""
+        url = f"{_BU_SITE}download/v{_BU_CURRENT}/pypy-builder"
+        await utils.answer(
+            message,
+            f"🧩 <b>PypyBuilder {_BU_CURRENT} · навык для ИИ</b>\n\n"
+            f'📄 <a href="{url}.md">Один файл для чата</a> · приложи к запросу с описанием модуля.\n'
+            f'📦 <a href="{url}.zip">ZIP с билдером</a> · для среды, которая умеет запускать Python.\n'
+            f'🛠 <a href="{url}.skill">Файл .skill</a> · для совместимого агента с установленным билдером.\n\n'
+            "Пример запроса — «Прочитай навык и сделай модуль .tea с моей картинкой, "
+            "поиском по сортам чая и кнопками. Проверь сценарии и собери .pypy».",
+        )
 
     @loader.command(ru_doc="[ask|auto|off|check|install ВЕРСИЯ|skip ВЕРСИЯ] | Обновления билдера и PypyLoader")
     async def pypyupdates(self, message):

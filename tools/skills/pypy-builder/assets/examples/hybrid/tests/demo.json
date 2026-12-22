@@ -1,0 +1,14 @@
+[
+  {
+    "send": ".digits",
+    "expect": "Нужен текст"
+  },
+  {
+    "send": ".digits Глава 7, том 12",
+    "expect": "Цифр 3"
+  },
+  {
+    "send": ".digits 🔥",
+    "expect": "Цифр 0"
+  }
+]

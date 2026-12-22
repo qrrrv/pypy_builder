@@ -1,0 +1,4 @@
+tests/
+*.bak
+*.tmp
+target/

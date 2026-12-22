@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Минуты в секунды</title>
+<style>
+body{font:18px system-ui;background:#172333;color:#f5f6ea;margin:2rem auto;max-width:28rem;padding:1rem}
+input,button,output{display:block;font:inherit;width:100%;padding:1rem;box-sizing:border-box;margin:.7rem 0;border:0;border-radius:.7rem}
+button{color:#10262d;background:#7de5b5}output{font-size:1.55rem}
+</style></head>
+<body><h1>Минуты в секунды</h1>
+<form><label>Минуты<input name="minutes" inputmode="numeric" value="15" maxlength="5"></label>
+<button>Перевести</button></form><output aria-live="polite"></output>
+<script src="/pypy-bridge.js"></script>
+<script>
+document.querySelector("form").onsubmit = async event => {
+  event.preventDefault()
+  const output = document.querySelector("output")
+  const minutes = event.currentTarget.elements.minutes.value
+  try {
+    const data = await window.PypyBridge.call("convert", {minutes})
+    output.textContent = data.error || (data.seconds + " с")
+  } catch {
+    output.textContent = "Проверь подключение к PypyBridge"
+  }
+}
+</script></body></html>

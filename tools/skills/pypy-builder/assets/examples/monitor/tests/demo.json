@@ -1,0 +1,14 @@
+[
+  {
+    "send": ".localfeed",
+    "expect": "Встреча в пятницу"
+  },
+  {
+    "send": ".feedconfig",
+    "expect": "Ключ не задан"
+  },
+  {
+    "send": ".localfeed",
+    "expect": "Открыта регистрация"
+  }
+]

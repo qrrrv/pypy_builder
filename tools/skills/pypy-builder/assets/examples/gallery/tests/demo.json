@@ -1,0 +1,34 @@
+[
+  {
+    "send": ".pocketcover",
+    "file": "cover.png",
+    "expect": "справочник"
+  },
+  {
+    "send": ".pocket",
+    "buttons": [
+      "Далее ›"
+    ],
+    "expect": "1/2"
+  },
+  {
+    "tap": "Далее ›",
+    "expect": "DATA_DIR",
+    "buttons": [
+      "‹ Назад"
+    ]
+  },
+  {
+    "tap": "‹ Назад",
+    "expect": "1/2"
+  },
+  {
+    "send": ".pocket дАнНые",
+    "expect": "DATA_DIR",
+    "buttons": []
+  },
+  {
+    "send": ".pocket нет",
+    "expect": "не найдена"
+  }
+]

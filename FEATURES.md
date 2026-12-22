@@ -210,3 +210,9 @@ await message.respond(file=str(logo))
 ## 0.10.1 · Обновления билдера и загрузчика
 
 Установи PypyLoader 1.8.1 и выбери режим в личных сообщениях. `.pypyupdates` открывает настройки, `.pypyupdates check` запускает проверку. Для консоли появилась команда `self-update`. [Инструкция и правила установки](ИНСТРУКЦИЯ.md#updates).
+
+<a id="v102"></a>
+
+## 0.10.2 · Навык PypyBuilder для разработки с ИИ
+
+`.pypyskill` выдаёт ссылки на руководство для чата, архив с билдером и файл .skill. `python3 pypy_build.py skill --format zip` создаёт полный комплект локально. [Восемь проектов и сценарии](tools/skills/pypy-builder/references/examples.md) помогают проверить работу ИИ перед установкой через Heroku.

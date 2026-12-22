@@ -1,0 +1,29 @@
+[
+  {
+    "send": ".tinyplan",
+    "expect": "Задач нет"
+  },
+  {
+    "send": ".tinyplan Прочитать <книгу>",
+    "expect": "&lt;книгу&gt;",
+    "buttons": [
+      "Готово"
+    ]
+  },
+  {
+    "send": ".tinyplan",
+    "expect": "Прочитать",
+    "buttons": [
+      "Готово"
+    ]
+  },
+  {
+    "tap": "Готово",
+    "expect": "Выполнено",
+    "buttons": []
+  },
+  {
+    "send": ".tinyplan",
+    "expect": "Задач нет"
+  }
+]

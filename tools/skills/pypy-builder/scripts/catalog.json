@@ -1,0 +1,81 @@
+{
+  "reply": {
+    "description": "WordLens · текст и ответ на сообщение, экранирование HTML",
+    "files": [
+      ".pypyignore",
+      "main.py",
+      "permissions.json",
+      "tests/demo.json"
+    ]
+  },
+  "gallery": {
+    "description": "PocketGuide · обложка, поиск по JSON и страницы",
+    "files": [
+      ".pypyignore",
+      "assets/cards.json",
+      "assets/cover.png",
+      "main.py",
+      "permissions.json",
+      "tests/demo.json"
+    ]
+  },
+  "scores": {
+    "description": "LeagueBoard · правила в отдельном файле и SQLite с миграцией",
+    "files": [
+      ".pypyignore",
+      "main.py",
+      "permissions.json",
+      "rules.py",
+      "tests/demo.json"
+    ]
+  },
+  "tasks": {
+    "description": "TinyPlan · состояние чата, владелец и версия кнопки",
+    "files": [
+      ".pypyignore",
+      "main.py",
+      "permissions.json",
+      "tests/demo.json"
+    ]
+  },
+  "monitor": {
+    "description": "LocalFeed · CSV, кэш, планировщик и наличие скрытой настройки",
+    "files": [
+      ".pypyignore",
+      "assets/feed.csv",
+      "main.py",
+      "permissions.json",
+      "tests/demo.json"
+    ]
+  },
+  "miniapp": {
+    "description": "UnitBox · общий обработчик команды и PypyBridge",
+    "files": [
+      ".pypyignore",
+      "main.py",
+      "permissions.json",
+      "tests/demo.json",
+      "webapp/index.html"
+    ]
+  },
+  "hybrid": {
+    "description": "TextMeter · Python и буфер UTF-8 в C/WASM",
+    "files": [
+      ".pypyignore",
+      "main.py",
+      "pypy.toml",
+      "src/meter.c",
+      "tests/demo.json"
+    ]
+  },
+  "standalone": {
+    "description": "Lantern · C++/WASM, кнопки, текстовый ресурс и счётчик",
+    "files": [
+      ".pypyignore",
+      "assets/hint.txt",
+      "pypy.toml",
+      "src/light.cpp",
+      "tests/demo.json"
+    ]
+  }
+}

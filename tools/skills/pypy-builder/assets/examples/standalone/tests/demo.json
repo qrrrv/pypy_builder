@@ -1,0 +1,25 @@
+[
+  {
+    "send": ".lantern",
+    "buttons": [
+      "Совет",
+      "Зажечь"
+    ]
+  },
+  {
+    "tap": "Совет",
+    "expect": "Свет виден издалека"
+  },
+  {
+    "send": ".lantern",
+    "expect": "Фонарь"
+  },
+  {
+    "tap": "Зажечь",
+    "expect": "1"
+  },
+  {
+    "send": ".lanternvisit",
+    "expect": "2"
+  }
+]

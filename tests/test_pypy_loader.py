@@ -155,10 +155,13 @@ class FakeCore(loader.Module):
         for cmd in (
             "lm", "dlm", "pypydlm", "pypypanel", "pypyhub", "pypywm", "pypyguard", "pypytop", "pypyadvisory", "pypyweb", "pypyupdate", "pypyrollback", "pypytrust",
             "pypyinfo", "pypycat", "pypygrep", "pypypin", "pypyunpin",
-            "pypyrm", "pypylog", "pypynotify", "pypyupdates", "pypybuild", "pypydoctor", "pypyclean", "pypystatus",
+            "pypyrm", "pypylog", "pypynotify", "pypyskill", "pypyupdates", "pypybuild", "pypydoctor", "pypyclean", "pypystatus",
         ):
             assert cmd in mods.commands, (cmd, sorted(mods.commands))
         assert pypy_inst.__class__.__name__ == "PypyLoader"
+        await pypy_inst.pypyskill(FakeMessage(b""))
+        assert all(f"/pypy-builder.{ext}" in answers[-1] for ext in ("zip", "skill", "md"))
+        answers.clear()
 
         # 3. Прямая команда .lm должна перекрывать алиас ядра.
         txt, handlers = mods.dispatch_candidates("lm")

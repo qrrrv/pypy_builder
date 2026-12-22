@@ -1,0 +1,20 @@
+permissions = ["assets", "buttons", "storage"]
+
+[module]
+name = "Lantern"
+mode = "standalone"
+version = "1.0.0"
+developer = "local"
+
+[limits]
+memory_mb = 16
+timeout_ms = 5000
+
+[components.light]
+source = "src/light.cpp"
+exports = { menu = "->json", hint = "->json", visit = "->json" }
+
+[commands]
+lantern = "light.menu"
+lanternhint = "light.hint"
+lanternvisit = "light.visit"

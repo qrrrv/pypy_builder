@@ -56,6 +56,7 @@ jobs:
         run: |
           python3 pypy_build.py toolchains
           python3 tests/test_components.py
+          python3 tests/test_skill.py
           python3 pypy_build.py doctor example_components --strict
           python3 pypy_build.py init RustNative --lang rust --target both -d "$RUNNER_TEMP/rust"
           python3 pypy_build.py test "$RUNNER_TEMP/rust" --allow-native --scenario "$RUNNER_TEMP/rust/tests/demo.json"

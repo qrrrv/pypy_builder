@@ -1,0 +1,4 @@
+interface:
+  display_name: "PypyBuilder для Heroku"
+  short_description: "Создание и проверка модулей .pypy для Heroku Userbot"
+  default_prompt: "Используй $pypy-builder, чтобы написать модуль для Heroku Userbot, проверить его сценарии и собрать файл .pypy."

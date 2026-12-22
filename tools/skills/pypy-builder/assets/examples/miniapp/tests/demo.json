@@ -1,0 +1,14 @@
+[
+  {
+    "send": ".unitbox 15",
+    "expect": "Секунд 900"
+  },
+  {
+    "send": ".unitbox -1",
+    "expect": "Укажи целое"
+  },
+  {
+    "send": ".unitbox 0",
+    "expect": "Секунд 0"
+  }
+]

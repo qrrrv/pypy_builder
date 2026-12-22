@@ -1,6 +1,8 @@
-# PypySDK и локальная разработка в PypyBuilder 0.10.1
+# PypySDK и локальная разработка в PypyBuilder 0.10.2
 
 [Выбор ресурсов по имени](FEATURES.md#v2) · [Ключи API](FEATURES.md#v5) · [SQLite и рейтинги](FEATURES.md#v8) · [Внешние наборы](FEATURES.md#v9)
+
+[Навык pypy-builder для нейросети](tools/skills/pypy-builder/SKILL.md) · [Примеры с тестами](tools/skills/pypy-builder/references/examples.md) · [Экспорт и подключение](ИНСТРУКЦИЯ.md#ai-skill)
 
 ## Вызов компонента из Python
 
@@ -47,7 +49,7 @@ python3 pypy_build.py test mybox ".myboxcount" ":tap +1"
 python3 pypy_build.py mybox -o dist/MyBox.pypy
 ```
 
-Для установки открой в Telegram файл `PypyLoader.py` из релиза 1.7.0 и ответь на документ командой `.lm`. Затем установи `dist/MyBox.pypy` таким же способом. Для работы кнопок в Telegram должен быть настроен inline-бот Heroku. В готовом `dist/Pulse.pypy` команды называются `.pulse`, `.pulseping` и `.pulsecount`.
+Для установки открой в Telegram файл `PypyLoader.py` из комплекта билдера и ответь на документ командой `.lm`. Затем установи `dist/MyBox.pypy` таким же способом. Для работы кнопок в Telegram должен быть настроен inline-бот Heroku. В готовом `dist/Pulse.pypy` команды называются `.pulse`, `.pulseping` и `.pulsecount`.
 
 ## Запись сценария в терминале
 
@@ -154,4 +156,4 @@ async def on_unload(self):
 .pypybuild "~/Мои модули/MyBox" --install
 ```
 
-PypyLoader 1.8.1 проверяет версию локального билдера для обеих команд. Если задан `PYPY_BUILDER_PATH`, используется именно этот путь. Иначе выбирается наиболее новая копия рядом с загрузчиком, в рабочей папке или `~/pypy_builder`. Для этих команд нужна версия от 0.9.0.
+PypyLoader 1.8.2 проверяет версию локального билдера для обеих команд. Если задан `PYPY_BUILDER_PATH`, используется именно этот путь. Иначе выбирается наиболее новая копия рядом с загрузчиком, в рабочей папке или `~/pypy_builder`. Для этих команд нужна версия от 0.9.0.

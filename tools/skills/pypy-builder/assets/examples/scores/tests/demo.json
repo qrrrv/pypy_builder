@@ -1,0 +1,26 @@
+[
+  {
+    "send": ".leaguetop",
+    "expect": "Пока нет"
+  },
+  {
+    "send": ".leaguewin <x>",
+    "expect": "Нужно имя"
+  },
+  {
+    "send": ".leaguewin Юг",
+    "expect": "побед 1"
+  },
+  {
+    "send": ".leaguewin Север",
+    "expect": "побед 1"
+  },
+  {
+    "send": ".leaguewin ЮГ",
+    "expect": "побед 2"
+  },
+  {
+    "send": ".leaguetop",
+    "expect": "1. юг — 2\n2. север — 1"
+  }
+]

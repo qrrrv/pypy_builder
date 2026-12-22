@@ -1,0 +1,11 @@
+[module]
+mode = "hybrid"
+
+[limits]
+memory_mb = 8
+timeout_ms = 5000
+
+[components.meter]
+source = "src/meter.c"
+target = "wasm"
+exports = { count_digits = "bytes->i32" }

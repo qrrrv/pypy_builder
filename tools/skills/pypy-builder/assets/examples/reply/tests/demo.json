@@ -1,0 +1,16 @@
+[
+  {
+    "send": ".wordlens",
+    "expect": "Пришли текст"
+  },
+  {
+    "send": ".wordlens",
+    "reply": "Мир и <чай>",
+    "expect": "&lt;чай&gt;"
+  },
+  {
+    "send": ".wordlens Только два",
+    "reply": "Раз",
+    "expect": "Слов 2"
+  }
+]
